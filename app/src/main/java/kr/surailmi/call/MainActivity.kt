@@ -97,7 +97,7 @@ class MainActivity : Activity() {
         }
         root.addView(toggle)
 
-        root.addView(button("소리 테스트 (18번)") {
+        root.addView(button("소리 테스트 (1번)") {
             if (Prefs.enabled(this)) {
                 ContextCompat.startForegroundService(
                     this,

@@ -7,8 +7,7 @@ object Config {
     const val HOST = "gddlzjcoavndcrjfbpcb.supabase.co"
     const val KEY =
         "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImdkZGx6amNvYXZuZGNyamZicGNiIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYyMjU3MDgsImV4cCI6MjExMTgwMTcwOH0.kjmINqdLWaxFYYrq-1AA-t0bnDotKNoLdAfBaEOTBr8"
-    const val TABLE_COUNT = 18
-    const val CALL_TEXT = "치워주세요"
+    const val CALL_TEXT = "치워주세요"   // 신호에 문구가 없을 때 기본값
 }
 
 /** 폰에 저장되는 설정 */
