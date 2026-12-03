@@ -71,6 +71,9 @@ class CallService : Service() {
 
     private val seen = LinkedHashSet<String>()
     private val notifOf = HashMap<String, Int>()
+    private val tableOf = HashMap<String, Int>()
+    private val claimed = LinkedHashSet<String>()      // 이미 누군가 먼저 "제가 갈게요"를 누른 호출
+    private val myCid = java.util.UUID.randomUUID().toString().take(8)
 
     private val reconnectRun = Runnable { connect() }
 
@@ -272,7 +275,7 @@ class CallService : Service() {
     private fun onOpened(s: WebSocket) {
         lastActivity = SystemClock.elapsedRealtime()
         val cfg = JSONObject()
-            .put("broadcast", JSONObject().put("self", false))
+            .put("broadcast", JSONObject().put("self", true))
             .put("presence", JSONObject().put("key", ""))
             .put("postgres_changes", JSONArray())
         val payload = JSONObject().put("config", cfg).put("access_token", Config.KEY)
@@ -350,13 +353,28 @@ class CallService : Service() {
 
     private fun onAck(p: JSONObject) {
         val id = p.optString("id")
+        if (id.isEmpty()) return
+        if (!claimed.add(id)) return                  // 먼저 누른 사람만 인정, 나중 신호는 무시
+        if (claimed.size > 100) {
+            val it = claimed.iterator()
+            it.next()
+            it.remove()
+        }
         val nid = notifOf.remove(id)
         if (nid != null) nm().cancel(nid)
+
+        val cid = p.optString("cid")
+        if (cid.isNotEmpty() && cid == myCid) return  // 내가 먼저 눌렀으면 내 폰에선 말하지 않음
+        val by = p.optString("by").trim().take(12).ifEmpty { "직원" }
+        val table = p.optInt("table", 0).let { if (it > 0) it else (tableOf[id] ?: 0) }
+        // 다른 직원이 먼저 눌렀을 때만 음성 안내 (눌렀다가 진 사람도 들음)
+        speak(if (table > 0) "$by ${table}번 테이블 갑니다" else "$by 갑니다")
     }
 
     private fun sendAck(id: String) {
         val name = Prefs.name(this).ifEmpty { "직원" }
-        val inner = JSONObject().put("id", id).put("by", name)
+        val inner = JSONObject().put("id", id).put("by", name).put("cid", myCid)
+        tableOf[id]?.let { inner.put("table", it) }
         val p = JSONObject().put("type", "broadcast").put("event", "ack").put("payload", inner)
         val msg = JSONObject()
             .put("topic", topic)
@@ -369,6 +387,8 @@ class CallService : Service() {
     private fun announce(id: String, table: Int, text: String) {
         val nid = 1000 + table
         notifOf[id] = nid
+        tableOf[id] = table
+        if (tableOf.size > 100) tableOf.remove(tableOf.keys.first())
 
         val open = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java),
