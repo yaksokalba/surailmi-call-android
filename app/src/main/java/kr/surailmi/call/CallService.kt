@@ -120,7 +120,7 @@ class CallService : Service() {
             if (id.isNotEmpty()) sendAck(id)
             if (nid != 0) nm().cancel(nid)
         } else if (act == ACTION_TEST) {
-            announce("test-" + System.currentTimeMillis(), Config.TABLE_COUNT)
+            announce("test-" + System.currentTimeMillis(), 1, Config.CALL_TEXT)
         }
 
         if (!running) startListening()
@@ -336,14 +336,16 @@ class CallService : Service() {
     private fun onCall(p: JSONObject) {
         val id = p.optString("id")
         val table = p.optInt("table", 0)
-        if (id.isEmpty() || table < 1 || table > Config.TABLE_COUNT) return
+        if (id.isEmpty() || table < 1 || table > 99) return
         if (!seen.add(id)) return
         if (seen.size > 100) {
             val it = seen.iterator()
             it.next()
             it.remove()
         }
-        announce(id, table)
+        // 호출 문구는 카운터가 신호에 담아 보냄 (가게별로 다를 수 있음)
+        val text = p.optString("text").trim().take(20).ifEmpty { Config.CALL_TEXT }
+        announce(id, table, text)
     }
 
     private fun onAck(p: JSONObject) {
@@ -364,7 +366,7 @@ class CallService : Service() {
         ws?.send(msg.toString())
     }
 
-    private fun announce(id: String, table: Int) {
+    private fun announce(id: String, table: Int, text: String) {
         val nid = 1000 + table
         notifOf[id] = nid
 
@@ -383,7 +385,7 @@ class CallService : Service() {
         val n = NotificationCompat.Builder(this, CH_CALL)
             .setSmallIcon(R.drawable.ic_stat)
             .setContentTitle("${table}번 테이블")
-            .setContentText(Config.CALL_TEXT)
+            .setContentText(text)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setAutoCancel(true)
@@ -395,7 +397,7 @@ class CallService : Service() {
         nm().notify(nid, n)
 
         // 알림음이 먼저 울린 뒤 음성
-        handler.postDelayed({ speak("${table}번 테이블 ${Config.CALL_TEXT}") }, 700)
+        handler.postDelayed({ speak("${table}번 테이블 ${text}") }, 700)
     }
 
     // ---------------------------------------------------------------- 음성

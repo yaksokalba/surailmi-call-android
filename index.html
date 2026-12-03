@@ -1,0 +1,605 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#17171a">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<title>수라일미 호출</title>
+<style>
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:#17171a;color:#f2f2f4;font-family:-apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Noto Sans KR",sans-serif}
+  body{display:flex;flex-direction:column;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+  header{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid #2c2c32}
+  header h1{font-size:18px;margin:0;flex:1}
+  .dot{width:12px;height:12px;border-radius:50%;background:#d9534f}
+  .dot.on{background:#3ecf6e}
+  .gear{background:none;border:0;color:#9a9aa3;font-size:14px;padding:6px 8px}
+  main{flex:1;overflow:auto;padding:14px 14px 24px}
+  .hint{color:#9a9aa3;font-size:13px;margin:0 0 12px;text-align:center}
+  .screen{max-width:480px;margin:0 auto}
+  label{display:block;font-size:14px;color:#b8b8c0;margin:16px 0 6px}
+  input[type=text],input[type=password]{width:100%;font-size:18px;padding:14px;border-radius:12px;border:1px solid #3a3a42;background:#202026;color:#fff}
+  .big{display:block;width:100%;font-size:20px;font-weight:700;padding:18px;border-radius:14px;border:0;background:#f5a623;color:#1b1b1f;margin-top:14px}
+  .big.alt{background:#2e2e36;color:#f2f2f4}
+  .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;max-width:520px;margin:0 auto}
+  .tbl{aspect-ratio:1/0.82;border-radius:16px;border:2px solid #34343c;background:#23232a;color:#f2f2f4;font-size:34px;font-weight:800;display:flex;flex-direction:column;align-items:center;justify-content:center;line-height:1.1}
+  .tbl small{font-size:12px;font-weight:600;margin-top:4px;min-height:14px}
+  .tbl:active{transform:scale(.97)}
+  .tbl.calling{background:#c0392b;border-color:#ff7a6b;animation:blink 1s infinite}
+  .tbl.taken{background:#1e7f4c;border-color:#3ecf6e}
+  @keyframes blink{50%{opacity:.7}}
+  .item{background:#23232a;border:1px solid #34343c;border-radius:14px;padding:14px;margin-bottom:10px}
+  .item.new{border-color:#ff7a6b}
+  .item.taken{opacity:.65}
+  .item .t{font-size:28px;font-weight:800}
+  .item .s{color:#9a9aa3;font-size:13px;margin-top:2px}
+  .row{display:flex;gap:8px;margin-top:10px}
+  .row button{flex:1;font-size:16px;font-weight:700;padding:14px;border-radius:12px;border:0;background:#2e2e36;color:#f2f2f4}
+  .row button.go{background:#3ecf6e;color:#10261a}
+  #toast{position:fixed;left:50%;bottom:calc(24px + env(safe-area-inset-bottom));transform:translateX(-50%);background:#000c;padding:12px 18px;border-radius:12px;font-size:15px;display:none;max-width:90%}
+  .empty{text-align:center;color:#6f6f78;margin-top:40px}
+  .chips{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;max-width:520px;margin:0 auto 12px}
+  .chip{padding:10px 16px;border-radius:999px;border:2px solid #3a3a42;background:#23232a;color:#f2f2f4;font-size:16px;font-weight:700}
+  .chip.sel{background:#f5a623;border-color:#f5a623;color:#1b1b1f}
+  .panel{max-width:480px;margin:0 auto}
+  .panel h2{font-size:20px;margin:6px 0 0}
+  .stepper{display:flex;align-items:center;gap:12px;margin-top:6px}
+  .stepper button{width:52px;height:52px;border-radius:14px;border:0;background:#2e2e36;color:#fff;font-size:26px;font-weight:700}
+  .stepper .n{font-size:30px;font-weight:800;min-width:56px;text-align:center}
+  .prow{display:flex;align-items:center;gap:8px;margin-top:8px}
+  .prow .pt{flex:1;background:#23232a;border:1px solid #34343c;border-radius:12px;padding:13px 14px;font-size:17px}
+  .prow button{width:46px;height:46px;border-radius:12px;border:0;background:#4a2a2a;color:#ff9a8f;font-size:20px;font-weight:700}
+  .addrow{display:flex;gap:8px;margin-top:10px}
+  .addrow button{padding:0 18px;border-radius:12px;border:0;background:#f5a623;color:#1b1b1f;font-size:16px;font-weight:700;white-space:nowrap}
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title">수라일미 호출</h1>
+  <span class="dot" id="dot" title="연결 상태"></span>
+  <button class="gear" id="admin" hidden>관리</button>
+  <button class="gear" id="gear" hidden>설정</button>
+</header>
+<main id="main"></main>
+<div id="toast"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script>
+(function(){
+'use strict';
+
+/* ===== 설정 ===== */
+var SUPABASE_URL = 'https://gddlzjcoavndcrjfbpcb.supabase.co';   // 수라일미 전용 프로젝트
+var SUPABASE_KEY = 'sb_publishable_UDWYubPvAHkeu8K8UysHjg__W1zz6v-';
+var FUNCTION_URL = SUPABASE_URL + '/functions/v1/shop';
+var VAPID_PUBLIC = 'BOFG9J-LrwodmvhMz6Ixv0ZA9_Bs817KIs1-HPofqWEz_7gPkpepOmeCFMHetQJcHr4niZPzVvWVAOZz5z3CpqQ';
+var TABLE_COUNT = 18;          // 서버 설정을 받기 전 임시값 (실제 값은 가게 설정에서 옴)
+var CALL_TEXT = '치워주세요';   // 문구가 없을 때 기본값: "N번 테이블 치워주세요"
+var EXPIRE_MS = 5 * 60 * 1000; // 호출 표시 유지 시간
+
+/* ===== 유틸 ===== */
+function $(id){ return document.getElementById(id); }
+var store = {
+  get: function(k){ try{ return localStorage.getItem(k); }catch(e){ return null; } },
+  set: function(k,v){ try{ localStorage.setItem(k,v); }catch(e){} },
+  del: function(k){ try{ localStorage.removeItem(k); }catch(e){} }
+};
+function el(tag, cls, text){
+  var e = document.createElement(tag);
+  if(cls) e.className = cls;
+  if(text != null) e.textContent = text;
+  return e;
+}
+var toastTimer;
+function toast(msg){
+  var t = $('toast'); t.textContent = msg; t.style.display = 'block';
+  clearTimeout(toastTimer); toastTimer = setTimeout(function(){ t.style.display='none'; }, 2200);
+}
+function uid(){ return Date.now().toString(36) + Math.random().toString(36).slice(2,7); }
+function hhmm(ts){
+  var d = new Date(ts);
+  return ('0'+d.getHours()).slice(-2) + ':' + ('0'+d.getMinutes()).slice(-2);
+}
+
+/* ===== 상태 ===== */
+var mode = store.get('mode');          // 'counter' | 'staff'
+var code = store.get('code') || '';    // 매장 코드(모든 폰 동일)
+var myName = store.get('name') || '';
+var sb = null, channel = null, connected = false;
+var wakeLock = null;
+var cfg = { tables: TABLE_COUNT, phrases: [CALL_TEXT] };   // 가게 설정 (테이블 수, 호출 문구들)
+var curPhrase = 0;                                         // 카운터에서 고른 문구 번호
+var inAdmin = false;                                       // 관리자 설정 화면 중인지
+
+/* ===== 연결 (Supabase Realtime Broadcast, DB 사용 안 함) ===== */
+function setStatus(ok){
+  connected = ok;
+  $('dot').className = 'dot' + (ok ? ' on' : '');
+}
+function connect(){
+  if(!window.supabase){ toast('인터넷 연결을 확인해주세요'); return; }
+  if(!sb) sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+  if(channel){ try{ sb.removeChannel(channel); }catch(e){} channel = null; }
+  setStatus(false);
+  channel = sb.channel('call:' + code, { config:{ broadcast:{ self:false } } });
+  channel.on('broadcast', { event:'call' }, function(m){ onCall(m.payload || {}); });
+  channel.on('broadcast', { event:'ack' },  function(m){ onAck(m.payload || {}); });
+  channel.on('broadcast', { event:'config' }, function(){ fetchConfig(); });
+  channel.subscribe(function(status){ setStatus(status === 'SUBSCRIBED'); });
+}
+function send(event, payload){
+  if(!channel) return Promise.resolve('error');
+  return channel.send({ type:'broadcast', event:event, payload:payload })
+    .catch(function(){ return 'error'; });
+}
+document.addEventListener('visibilitychange', function(){
+  if(document.visibilityState === 'visible'){
+    if(mode && code && !connected) connect();
+    if(mode) requestWake();
+  }
+});
+window.addEventListener('online', function(){ if(mode && code) connect(); });
+
+/* ===== 화면 꺼짐 방지 ===== */
+function requestWake(){
+  try{
+    if('wakeLock' in navigator){
+      navigator.wakeLock.request('screen').then(function(l){ wakeLock = l; }).catch(function(){});
+    }
+  }catch(e){}
+}
+
+/* ===== 소리 ===== */
+var audioCtx = null, koVoice = null;
+function pickVoice(){
+  if(!('speechSynthesis' in window)) return;
+  var vs = speechSynthesis.getVoices();
+  koVoice = null;
+  for(var i=0;i<vs.length;i++){ if((vs[i].lang||'').toLowerCase().replace('_','-').indexOf('ko') === 0){ koVoice = vs[i]; break; } }
+}
+if('speechSynthesis' in window){
+  pickVoice();
+  speechSynthesis.onvoiceschanged = pickVoice;
+}
+function unlockAudio(){
+  try{
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if(AC && !audioCtx) audioCtx = new AC();
+    if(audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+  }catch(e){}
+}
+function chime(){
+  if(!audioCtx) return;
+  try{
+    var t0 = audioCtx.currentTime;
+    [880, 660].forEach(function(f, i){
+      var o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      o.type = 'sine'; o.frequency.value = f;
+      g.gain.setValueAtTime(0.0001, t0 + i*0.22);
+      g.gain.exponentialRampToValueAtTime(0.5, t0 + i*0.22 + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + i*0.22 + 0.2);
+      o.connect(g); g.connect(audioCtx.destination);
+      o.start(t0 + i*0.22); o.stop(t0 + i*0.22 + 0.22);
+    });
+  }catch(e){}
+}
+function speak(text){
+  if(!('speechSynthesis' in window)) return;
+  try{
+    var u = new SpeechSynthesisUtterance(text);
+    u.lang = 'ko-KR'; if(koVoice) u.voice = koVoice;
+    u.rate = 1; u.volume = 1;
+    speechSynthesis.speak(u);
+  }catch(e){}
+}
+function announce(table, text){
+  text = text || CALL_TEXT;
+  unlockAudio(); chime();
+  setTimeout(function(){ speak(table + '번 테이블 ' + text); }, 450);
+  try{ if(navigator.vibrate) navigator.vibrate([200,100,200]); }catch(e){}
+}
+
+/* ===== 푸시 알림 (폰 화면이 꺼져 있어도 도착) ===== */
+var pushState = '';   // on | denied | needinstall | unsupported | badcode | error | ''
+function urlB64(s){
+  var p = '='.repeat((4 - s.length % 4) % 4);
+  var raw = atob((s + p).replace(/-/g,'+').replace(/_/g,'/'));
+  var a = new Uint8Array(raw.length);
+  for(var i=0;i<raw.length;i++) a[i] = raw.charCodeAt(i);
+  return a;
+}
+function isIOS(){
+  return /iphone|ipad|ipod/i.test(navigator.userAgent) ||
+         (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+}
+function isStandalone(){
+  return window.navigator.standalone === true ||
+         (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+}
+// permPromise: 시작 버튼을 누른 순간 바로 요청한 알림 권한 결과 (아이폰은 클릭 즉시 요청해야 함)
+function setupPush(permPromise){
+  if(!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)){
+    pushState = (isIOS() && !isStandalone()) ? 'needinstall' : 'unsupported';
+    return Promise.resolve();
+  }
+  return Promise.all([
+    navigator.serviceWorker.register('sw.js').then(function(){ return navigator.serviceWorker.ready; }),
+    permPromise || Promise.resolve(Notification.permission)
+  ]).then(function(x){
+    var reg = x[0], perm = x[1];
+    if(perm === 'denied'){ pushState = 'denied'; return; }
+    if(perm !== 'granted'){ pushState = ''; return; }
+    return reg.pushManager.getSubscription().then(function(sub){
+      return sub || reg.pushManager.subscribe({ userVisibleOnly:true, applicationServerKey:urlB64(VAPID_PUBLIC) });
+    }).then(function(sub){
+      return fetch(FUNCTION_URL, {
+        method:'POST', headers:{ 'Content-Type':'application/json' },
+        body: JSON.stringify({ action:'subscribe', code:code, name:myName, subscription:sub.toJSON() })
+      }).then(function(r){ pushState = r.ok ? 'on' : (r.status === 403 ? 'badcode' : 'error'); });
+    });
+  }).catch(function(){ pushState = 'error'; });
+}
+function pushStatusText(){
+  switch(pushState){
+    case 'on': return '🔔 알림 켜짐 – 화면이 꺼져 있어도 알림으로 옵니다';
+    case 'denied': return '🔕 알림이 차단됨 – 폰 설정에서 이 사이트의 알림을 허용해주세요';
+    case 'needinstall': return '📲 아이폰은 공유 버튼 → "홈 화면에 추가" 후, 홈 화면 아이콘으로 열어야 알림이 옵니다';
+    case 'unsupported': return '이 브라우저는 알림을 지원하지 않습니다 (앱을 켜둔 상태에서만 소리 납니다)';
+    case 'badcode': return '⚠ 매장 코드가 서버와 다릅니다 – 설정에서 코드를 다시 입력해주세요';
+    case 'error': return '⚠ 알림 등록 실패 – 인터넷을 확인하고 설정에서 다시 시작해주세요';
+    default: return '알림이 허용되지 않았습니다 (앱을 켜둔 상태에서만 소리 납니다)';
+  }
+}
+// 서비스 워커가 알려주는 호출 (실시간 연결이 끊겨도 앱이 열려 있으면 음성 안내)
+if('serviceWorker' in navigator){
+  navigator.serviceWorker.addEventListener('message', function(e){
+    if(e.data && e.data.type === 'call') onCall(e.data.payload || {});
+  });
+}
+
+/* ===== 호출 데이터 ===== */
+var tableState = {};   // 카운터: table -> {id, ts, by}
+var calls = [];        // 직원: [{id, table, ts, by}]
+var seen = {};         // 중복 방지
+
+function onCall(p){
+  if(!p || !p.id || !p.table) return;
+  var table = parseInt(p.table, 10);
+  if(!(table >= 1 && table <= 99)) return;
+  if(mode !== 'staff') return;          // 호출은 직원 폰만 처리
+  if(seen[p.id]) return; seen[p.id] = 1;
+  var text = (typeof p.text === 'string' && p.text) ? p.text.slice(0, 20) : CALL_TEXT;
+  calls.unshift({ id:p.id, table:table, text:text, ts:p.ts || Date.now(), by:'' });
+  if(calls.length > 30) calls.length = 30;
+  announce(table, text);
+  renderStaff();
+}
+function onAck(p){
+  if(!p || !p.id) return;
+  var by = String(p.by || '직원').slice(0, 12);
+  if(mode === 'staff'){
+    for(var i=0;i<calls.length;i++){ if(calls[i].id === p.id && !calls[i].by){ calls[i].by = by; } }
+    renderStaff();
+  } else if(mode === 'counter'){
+    for(var k in tableState){ if(tableState[k].id === p.id){ tableState[k].by = by; } }
+    renderCounter();
+  }
+}
+
+/* ===== 가게 설정 (테이블 수·호출 문구, 서버에 저장) ===== */
+function api(body){
+  body.code = code;
+  return fetch(FUNCTION_URL, {
+    method:'POST', headers:{ 'Content-Type':'application/json' }, body: JSON.stringify(body)
+  }).then(function(r){
+    return r.json().catch(function(){ return {}; }).then(function(j){ return { status:r.status, data:j }; });
+  }).catch(function(){ return { status:0, data:{} }; });
+}
+function applyConfig(c){
+  var t = parseInt(c.tables, 10);
+  if(!(t >= 1 && t <= 99) || !Array.isArray(c.phrases) || !c.phrases.length) return false;
+  var ph = [];
+  c.phrases.forEach(function(x){ if(typeof x === 'string' && x && ph.length < 12) ph.push(x.slice(0, 20)); });
+  if(!ph.length) return false;
+  cfg = { tables:t, phrases:ph };
+  if(curPhrase >= cfg.phrases.length) curPhrase = 0;
+  store.set('cfg:' + code, JSON.stringify(cfg));
+  return true;
+}
+function loadCachedConfig(){
+  try{
+    var s = store.get('cfg:' + code);
+    if(s) applyConfig(JSON.parse(s));
+  }catch(e){}
+}
+function fetchConfig(){
+  return api({ action:'config' }).then(function(r){
+    if(r.status === 403){
+      toast('등록되지 않은 매장 코드입니다 – 설정에서 코드를 확인해주세요');
+      return;
+    }
+    if(r.status === 200 && applyConfig(r.data || {})){
+      if(mode === 'counter') renderCounter();
+    }
+  });
+}
+
+/* ===== 관리자 설정 화면 (카운터에서만) ===== */
+function closeAdmin(){
+  inAdmin = false;
+  renderCounter();
+}
+function openAdmin(){
+  inAdmin = true;
+  var draftT = cfg.tables, draftP = cfg.phrases.slice();
+  var main = $('main'); main.innerHTML = ''; main.removeAttribute('data-sig');
+  var p = el('div','panel');
+  p.appendChild(el('h2', null, '가게 설정'));
+
+  p.appendChild(el('label', null, '테이블 수'));
+  var st = el('div','stepper');
+  var minus = el('button', null, '−');
+  var num = el('span','n', String(draftT));
+  var plus = el('button', null, '+');
+  minus.onclick = function(){ if(draftT > 1){ draftT--; num.textContent = String(draftT); } };
+  plus.onclick = function(){ if(draftT < 99){ draftT++; num.textContent = String(draftT); } };
+  st.appendChild(minus); st.appendChild(num); st.appendChild(plus);
+  p.appendChild(st);
+
+  p.appendChild(el('label', null, '호출 문구 ("N번 테이블 ○○"로 읽어줍니다)'));
+  var list = el('div');
+  p.appendChild(list);
+  function drawList(){
+    list.innerHTML = '';
+    draftP.forEach(function(ph, idx){
+      var r = el('div','prow');
+      r.appendChild(el('div','pt', ph));
+      var d = el('button', null, '✕');
+      d.onclick = function(){
+        if(draftP.length <= 1){ toast('문구는 최소 1개가 필요합니다'); return; }
+        draftP.splice(idx, 1); drawList();
+      };
+      r.appendChild(d);
+      list.appendChild(r);
+    });
+  }
+  drawList();
+
+  var addRow = el('div','addrow');
+  var ai = el('input'); ai.type = 'text'; ai.placeholder = '새 문구 (예: 물 주세요)'; ai.maxLength = 20;
+  var ab = el('button', null, '추가');
+  ab.onclick = function(){
+    var t = ai.value.trim();
+    if(!t) return;
+    if(draftP.indexOf(t) >= 0){ toast('이미 있는 문구입니다'); return; }
+    if(draftP.length >= 12){ toast('문구는 최대 12개까지입니다'); return; }
+    draftP.push(t); ai.value = ''; drawList();
+  };
+  addRow.appendChild(ai); addRow.appendChild(ab);
+  p.appendChild(addRow);
+
+  p.appendChild(el('label', null, '관리자 비밀번호'));
+  var pw = el('input'); pw.type = 'password'; pw.placeholder = '저장하려면 입력'; pw.autocomplete = 'off';
+  p.appendChild(pw);
+
+  var save = el('button','big','저장');
+  save.onclick = function(){
+    var a = pw.value;
+    if(!a){ toast('관리자 비밀번호를 입력해주세요'); return; }
+    save.disabled = true;
+    api({ action:'setConfig', admin:a, tables:draftT, phrases:draftP }).then(function(r){
+      save.disabled = false;
+      if(r.status === 200 && applyConfig(r.data || {})){
+        send('config', { ts:Date.now() });   // 다른 폰도 새 설정을 받게 알림
+        toast('저장되었습니다');
+        closeAdmin();
+      } else if(r.status === 403){
+        toast('관리자 비밀번호가 맞지 않습니다');
+      } else {
+        toast('저장 실패 – 연결을 확인해주세요');
+      }
+    });
+  };
+  var cancel = el('button','big alt','취소');
+  cancel.onclick = closeAdmin;
+  p.appendChild(save); p.appendChild(cancel);
+  main.appendChild(p);
+}
+
+/* ===== 설정 화면 ===== */
+function renderSetup(){
+  var main = $('main'); main.innerHTML = ''; main.removeAttribute('data-sig');
+  $('title').textContent = '수라일미 호출';
+  $('gear').hidden = true;
+  $('admin').hidden = true;
+  var s = el('div','screen');
+  s.appendChild(el('label', null, '매장 코드 (사장님이 정한 코드를 모든 폰에 똑같이 입력)'));
+  var ci = el('input'); ci.type = 'text'; ci.value = code; ci.placeholder = '예: surailmi-2580';
+  ci.autocapitalize = 'off'; ci.autocomplete = 'off'; ci.spellcheck = false;
+  s.appendChild(ci);
+  s.appendChild(el('p','hint','다른 사람이 쉽게 못 맞히는 영문·숫자로 정해주세요. 코드가 같은 폰끼리만 신호가 갑니다.'));
+  var b1 = el('button','big','카운터로 사용 (테이블 버튼)');
+  var b2 = el('button','big alt','홀 직원으로 사용 (음성 듣기)');
+  function pick(m){
+    var c = ci.value.trim();
+    if(c.length < 4){ toast('매장 코드를 4글자 이상 입력해주세요'); return; }
+    code = c; mode = m; store.set('code', code); store.set('mode', mode);
+    start();
+  }
+  b1.onclick = function(){ pick('counter'); };
+  b2.onclick = function(){ pick('staff'); };
+  s.appendChild(b1); s.appendChild(b2);
+  main.appendChild(s);
+}
+
+/* ===== 카운터 화면 ===== */
+function renderCounter(){
+  if(inAdmin) return;
+  var main = $('main');
+  var sig = cfg.tables + '|' + cfg.phrases.join('\u0001') + '|' + curPhrase;
+  if(!$('grid') || main.getAttribute('data-sig') !== sig){
+    main.innerHTML = ''; main.setAttribute('data-sig', sig);
+    if(cfg.phrases.length > 1){
+      var chips = el('div','chips');
+      cfg.phrases.forEach(function(ph, idx){
+        var c = el('button','chip' + (idx === curPhrase ? ' sel' : ''), ph);
+        c.onclick = function(){ curPhrase = idx; renderCounter(); };
+        chips.appendChild(c);
+      });
+      main.appendChild(chips);
+    }
+    main.appendChild(el('p','hint','테이블을 누르면 직원 이어폰으로 "N번 테이블 ' + cfg.phrases[curPhrase] + '"가 나옵니다'));
+    var grid = el('div','grid'); grid.id = 'grid';
+    if(cfg.tables > 24) grid.style.gridTemplateColumns = 'repeat(4,1fr)';
+    main.appendChild(grid);
+    for(var n=1; n<=cfg.tables; n++){
+      (function(n){
+        var b = el('button','tbl'); b.id = 'tb' + n;
+        b.appendChild(el('span', null, String(n)));
+        b.appendChild(el('small', null, ''));
+        b.onclick = function(){ pressTable(n); };
+        grid.appendChild(b);
+      })(n);
+    }
+  }
+  var now = Date.now();
+  for(var i=1; i<=cfg.tables; i++){
+    var st = tableState[i];
+    if(st && now - st.ts > EXPIRE_MS){ delete tableState[i]; st = null; }
+    var b = $('tb' + i);
+    b.className = 'tbl' + (st ? (st.by ? ' taken' : ' calling') : '');
+    b.lastChild.textContent = st ? (st.by ? st.by + ' 출발' : '호출중') : '';
+  }
+}
+function pressTable(n){
+  var st = tableState[n];
+  if(st && st.by){            // 직원이 이미 가는 중 → 누르면 완료 처리
+    delete tableState[n]; renderCounter(); return;
+  }
+  var id = uid();
+  tableState[n] = { id:id, ts:Date.now(), by:'' };
+  renderCounter();
+  try{ if(navigator.vibrate) navigator.vibrate(30); }catch(e){}
+  // 두 길로 동시에 보냄: ① 실시간(앱 켜진 폰 즉시) ② 알림 서버(꺼진 폰까지)
+  var text = cfg.phrases[curPhrase] || CALL_TEXT;
+  var payload = { id:id, table:n, text:text, ts:Date.now() };
+  var pushReq = fetch(FUNCTION_URL, {
+    method:'POST', headers:{ 'Content-Type':'application/json' },
+    body: JSON.stringify({ action:'call', code:code, table:n, id:id, text:text })
+  }).then(function(r){ return r.status; }).catch(function(){ return 0; });
+  Promise.all([send('call', payload), pushReq]).then(function(r){
+    var live = r[0] === 'ok', status = r[1];
+    if(status === 403){
+      delete tableState[n]; renderCounter();
+      toast('매장 코드가 서버와 다릅니다 – 설정에서 코드를 확인해주세요');
+    } else if(status === 400){
+      // 다른 폰에서 설정이 바뀐 경우 – 새 설정을 받아옴
+      fetchConfig();
+      if(!live){
+        delete tableState[n]; renderCounter();
+        toast('설정이 바뀌었습니다 – 다시 눌러주세요');
+      }
+    } else if(!live && status !== 200){
+      delete tableState[n]; renderCounter();
+      toast(n + '번 전송 실패 – 연결을 확인하고 다시 눌러주세요');
+    }
+  });
+}
+setInterval(function(){ if(mode === 'counter' && $('grid')) renderCounter(); }, 15000);
+
+/* ===== 직원 화면 ===== */
+var staffStarted = false;
+function renderStaff(){
+  var main = $('main');
+  if(!staffStarted){
+    main.innerHTML = '';
+    var s = el('div','screen');
+    s.appendChild(el('label', null, '내 이름 (선택 – 누가 가는지 카운터에 표시됩니다)'));
+    var ni = el('input'); ni.type = 'text'; ni.value = myName; ni.placeholder = '예: 이모'; ni.maxLength = 12;
+    s.appendChild(ni);
+    var b = el('button','big','시작 (소리 켜기)');
+    b.onclick = function(){
+      myName = ni.value.trim(); store.set('name', myName);
+      staffStarted = true; unlockAudio(); requestWake();
+      // 알림 권한은 클릭 즉시 요청 (아이폰 필수)
+      var perm = null;
+      try{
+        if('Notification' in window){
+          perm = (Notification.permission === 'default')
+            ? Promise.resolve(Notification.requestPermission()) : Promise.resolve(Notification.permission);
+        }
+      }catch(e){ perm = null; }
+      chime(); setTimeout(function(){ speak('연결되었습니다'); }, 450);
+      renderStaff();
+      setupPush(perm).then(renderStaff);
+    };
+    s.appendChild(b);
+    s.appendChild(el('p','hint','시작을 누르고 "알림 허용"을 눌러주세요. 이어폰을 연결하면 앱이 켜진 동안은 음성도 나옵니다.'));
+    if(isIOS() && !isStandalone()){
+      s.appendChild(el('p','hint','📲 아이폰: 공유 버튼 → "홈 화면에 추가" 후 홈 화면 아이콘으로 열어야 알림이 옵니다.'));
+    }
+    main.appendChild(s);
+    return;
+  }
+  main.innerHTML = '';
+  var wrap = el('div','screen');
+  wrap.appendChild(el('p','hint', connected ? '대기 중 – 호출이 오면 알려드립니다' : '연결 중… (빨간 불이면 인터넷 확인)'));
+  wrap.appendChild(el('p','hint', pushStatusText()));
+  if(!calls.length){
+    wrap.appendChild(el('div','empty','아직 호출이 없습니다'));
+  }
+  calls.forEach(function(c){
+    var it = el('div','item' + (c.by ? ' taken' : ' new'));
+    it.appendChild(el('div','t', c.table + '번 테이블 ' + (c.text || CALL_TEXT)));
+    it.appendChild(el('div','s', hhmm(c.ts) + (c.by ? ' · ' + c.by + ' 처리중' : '')));
+    var row = el('div','row');
+    var again = el('button', null, '다시 듣기');
+    again.onclick = function(){ announce(c.table, c.text); };
+    row.appendChild(again);
+    if(!c.by){
+      var go = el('button','go','제가 갈게요');
+      go.onclick = function(){
+        var name = myName || '직원';
+        c.by = name; renderStaff();
+        send('ack', { id:c.id, by:name });
+      };
+      row.appendChild(go);
+    }
+    it.appendChild(row);
+    wrap.appendChild(it);
+  });
+  main.appendChild(wrap);
+}
+
+/* ===== 시작 ===== */
+function start(){
+  if(!mode || !code){ renderSetup(); return; }
+  $('gear').hidden = false;
+  $('admin').hidden = (mode !== 'counter');
+  $('title').textContent = '수라일미 · ' + (mode === 'counter' ? '카운터' : '홀 직원');
+  loadCachedConfig();                 // 인터넷이 느려도 마지막 설정으로 바로 표시
+  connect(); requestWake();
+  if(mode === 'counter') renderCounter(); else renderStaff();
+  fetchConfig();                      // 서버의 최신 설정 받아오기
+}
+// 연결 상태가 바뀌면 직원 화면 안내 문구 갱신
+setInterval(function(){ if(mode === 'staff' && staffStarted) renderStaff(); }, 5000);
+
+$('gear').onclick = function(){
+  if(channel && sb){ try{ sb.removeChannel(channel); }catch(e){} channel = null; }
+  setStatus(false);
+  mode = null; staffStarted = false; inAdmin = false; tableState = {}; calls = [];
+  store.del('mode');
+  renderSetup();
+};
+$('admin').onclick = function(){ if(mode === 'counter') openAdmin(); };
+
+start();
+})();
+</script>
+</body>
+</html>
