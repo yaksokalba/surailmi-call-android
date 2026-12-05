@@ -168,7 +168,7 @@ class CallService : Service() {
         m.createNotificationChannel(
             NotificationChannel(CH_LISTEN, "호출 대기", NotificationManager.IMPORTANCE_LOW)
         )
-        val c = NotificationChannel(CH_CALL, "테이블 호출", NotificationManager.IMPORTANCE_HIGH)
+        val c = NotificationChannel(CH_CALL, "Hey Bell 호출", NotificationManager.IMPORTANCE_HIGH)
         c.enableVibration(true)
         c.vibrationPattern = longArrayOf(0, 300, 150, 300)
         m.createNotificationChannel(c)
@@ -181,7 +181,7 @@ class CallService : Service() {
         )
         return NotificationCompat.Builder(this, CH_LISTEN)
             .setSmallIcon(R.drawable.ic_stat)
-            .setContentTitle("수라일미 호출 대기 중")
+            .setContentTitle("Hey Bell 호출 대기 중")
             .setContentText(text)
             .setOngoing(true)
             .setContentIntent(pi)
@@ -274,11 +274,14 @@ class CallService : Service() {
         ws = client.newWebSocket(Request.Builder().url(url).build(), listener)
     }
 
+    private var tracked = false
+
     private fun onOpened(s: WebSocket) {
+        tracked = false
         lastActivity = SystemClock.elapsedRealtime()
         val cfg = JSONObject()
             .put("broadcast", JSONObject().put("self", true))
-            .put("presence", JSONObject().put("key", ""))
+            .put("presence", JSONObject().put("key", myCid).put("enabled", true))
             .put("postgres_changes", JSONArray())
         val payload = JSONObject().put("config", cfg).put("access_token", Config.KEY)
         val join = JSONObject()
@@ -303,6 +306,10 @@ class CallService : Service() {
                     if (st == "ok") {
                         connected = true
                         retry = 0
+                        if (!tracked) {
+                            tracked = true
+                            sendTrack()
+                        }
                         updateFg("연결됨 – 호출을 기다리는 중")
                     } else {
                         updateFg("연결 거부됨 – 다시 시도 중")
@@ -342,6 +349,8 @@ class CallService : Service() {
         val id = p.optString("id")
         val table = p.optInt("table", 0)
         if (id.isEmpty() || table < 1 || table > 99) return
+        val to = p.optString("to")
+        if (to.isNotEmpty() && to != myCid) return   // 다른 직원에게 지정된 호출은 듣지 않음
         if (!seen.add(id)) return
         if (seen.size > 100) {
             val it = seen.iterator()
@@ -380,6 +389,19 @@ class CallService : Service() {
             else if (custom) "$by ${table}번 갑니다"
             else "$by ${table}번 $unit 갑니다"
         )
+    }
+
+    // 카운터에 내 이름이 뜨도록 입장 신호(presence)를 보냄
+    private fun sendTrack() {
+        val name = Prefs.name(this).ifEmpty { "직원" }.take(12)
+        val inner = JSONObject().put("cid", myCid).put("name", name).put("role", "staff")
+        val p = JSONObject().put("type", "presence").put("event", "track").put("payload", inner)
+        val msg = JSONObject()
+            .put("topic", topic)
+            .put("event", "presence")
+            .put("payload", p)
+            .put("ref", nextRef())
+        ws?.send(msg.toString())
     }
 
     private fun sendAck(id: String) {
