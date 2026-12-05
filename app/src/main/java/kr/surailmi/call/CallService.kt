@@ -72,6 +72,8 @@ class CallService : Service() {
     private val seen = LinkedHashSet<String>()
     private val notifOf = HashMap<String, Int>()
     private val tableOf = HashMap<String, Int>()
+    private val unitOf = HashMap<String, String>()
+    private val customOf = LinkedHashSet<String>()
     private val claimed = LinkedHashSet<String>()      // 이미 누군가 먼저 "제가 갈게요"를 누른 호출
     private val myCid = java.util.UUID.randomUUID().toString().take(8)
 
@@ -123,7 +125,7 @@ class CallService : Service() {
             if (id.isNotEmpty()) sendAck(id)
             if (nid != 0) nm().cancel(nid)
         } else if (act == ACTION_TEST) {
-            announce("test-" + System.currentTimeMillis(), 1, Config.CALL_TEXT)
+            announce("test-" + System.currentTimeMillis(), 1, Config.CALL_TEXT, "테이블")
         }
 
         if (!running) startListening()
@@ -166,7 +168,7 @@ class CallService : Service() {
         m.createNotificationChannel(
             NotificationChannel(CH_LISTEN, "호출 대기", NotificationManager.IMPORTANCE_LOW)
         )
-        val c = NotificationChannel(CH_CALL, "테이블 호출", NotificationManager.IMPORTANCE_HIGH)
+        val c = NotificationChannel(CH_CALL, "Hey Bell 호출", NotificationManager.IMPORTANCE_HIGH)
         c.enableVibration(true)
         c.vibrationPattern = longArrayOf(0, 300, 150, 300)
         m.createNotificationChannel(c)
@@ -179,7 +181,7 @@ class CallService : Service() {
         )
         return NotificationCompat.Builder(this, CH_LISTEN)
             .setSmallIcon(R.drawable.ic_stat)
-            .setContentTitle("수라일미 호출 대기 중")
+            .setContentTitle("Hey Bell 호출 대기 중")
             .setContentText(text)
             .setOngoing(true)
             .setContentIntent(pi)
@@ -272,11 +274,14 @@ class CallService : Service() {
         ws = client.newWebSocket(Request.Builder().url(url).build(), listener)
     }
 
+    private var tracked = false
+
     private fun onOpened(s: WebSocket) {
+        tracked = false
         lastActivity = SystemClock.elapsedRealtime()
         val cfg = JSONObject()
             .put("broadcast", JSONObject().put("self", true))
-            .put("presence", JSONObject().put("key", ""))
+            .put("presence", JSONObject().put("key", myCid).put("enabled", true))
             .put("postgres_changes", JSONArray())
         val payload = JSONObject().put("config", cfg).put("access_token", Config.KEY)
         val join = JSONObject()
@@ -301,6 +306,10 @@ class CallService : Service() {
                     if (st == "ok") {
                         connected = true
                         retry = 0
+                        if (!tracked) {
+                            tracked = true
+                            sendTrack()
+                        }
                         updateFg("연결됨 – 호출을 기다리는 중")
                     } else {
                         updateFg("연결 거부됨 – 다시 시도 중")
@@ -340,6 +349,8 @@ class CallService : Service() {
         val id = p.optString("id")
         val table = p.optInt("table", 0)
         if (id.isEmpty() || table < 1 || table > 99) return
+        val to = p.optString("to")
+        if (to.isNotEmpty() && to != myCid) return   // 다른 직원에게 지정된 호출은 듣지 않음
         if (!seen.add(id)) return
         if (seen.size > 100) {
             val it = seen.iterator()
@@ -348,7 +359,10 @@ class CallService : Service() {
         }
         // 호출 문구는 카운터가 신호에 담아 보냄 (가게별로 다를 수 있음)
         val text = p.optString("text").trim().take(20).ifEmpty { Config.CALL_TEXT }
-        announce(id, table, text)
+        val unit = p.optString("unit").trim().take(8).ifEmpty { "테이블" }
+        val say = p.optString("say").trim().take(52)
+        val custom = p.optBoolean("custom", false)
+        announce(id, table, text, unit, say, custom)
     }
 
     private fun onAck(p: JSONObject) {
@@ -367,14 +381,35 @@ class CallService : Service() {
         if (cid.isNotEmpty() && cid == myCid) return  // 내가 먼저 눌렀으면 내 폰에선 말하지 않음
         val by = p.optString("by").trim().take(12).ifEmpty { "직원" }
         val table = p.optInt("table", 0).let { if (it > 0) it else (tableOf[id] ?: 0) }
+        val unit = p.optString("unit").trim().take(8).ifEmpty { unitOf[id] ?: "테이블" }
+        val custom = p.optBoolean("custom", false) || customOf.contains(id)
         // 다른 직원이 먼저 눌렀을 때만 음성 안내 (눌렀다가 진 사람도 들음)
-        speak(if (table > 0) "$by ${table}번 테이블 갑니다" else "$by 갑니다")
+        speak(
+            if (table <= 0) "$by 갑니다"
+            else if (custom) "$by ${table}번 갑니다"
+            else "$by ${table}번 $unit 갑니다"
+        )
+    }
+
+    // 카운터에 내 이름이 뜨도록 입장 신호(presence)를 보냄
+    private fun sendTrack() {
+        val name = Prefs.name(this).ifEmpty { "직원" }.take(12)
+        val inner = JSONObject().put("cid", myCid).put("name", name).put("role", "staff")
+        val p = JSONObject().put("type", "presence").put("event", "track").put("payload", inner)
+        val msg = JSONObject()
+            .put("topic", topic)
+            .put("event", "presence")
+            .put("payload", p)
+            .put("ref", nextRef())
+        ws?.send(msg.toString())
     }
 
     private fun sendAck(id: String) {
         val name = Prefs.name(this).ifEmpty { "직원" }
         val inner = JSONObject().put("id", id).put("by", name).put("cid", myCid)
         tableOf[id]?.let { inner.put("table", it) }
+        unitOf[id]?.let { inner.put("unit", it) }
+        if (customOf.contains(id)) inner.put("custom", true)
         val p = JSONObject().put("type", "broadcast").put("event", "ack").put("payload", inner)
         val msg = JSONObject()
             .put("topic", topic)
@@ -384,10 +419,15 @@ class CallService : Service() {
         ws?.send(msg.toString())
     }
 
-    private fun announce(id: String, table: Int, text: String) {
+    private fun announce(id: String, table: Int, text: String, unit: String, say: String = "", custom: Boolean = false) {
         val nid = 1000 + table
         notifOf[id] = nid
         tableOf[id] = table
+        unitOf[id] = unit
+        if (custom) customOf.add(id)
+        if (customOf.size > 100) customOf.remove(customOf.first())
+        val line = say.ifEmpty { "${table}번 ${unit} ${text}" }
+        if (unitOf.size > 100) unitOf.remove(unitOf.keys.first())
         if (tableOf.size > 100) tableOf.remove(tableOf.keys.first())
 
         val open = PendingIntent.getActivity(
@@ -404,8 +444,8 @@ class CallService : Service() {
         )
         val n = NotificationCompat.Builder(this, CH_CALL)
             .setSmallIcon(R.drawable.ic_stat)
-            .setContentTitle("${table}번 테이블")
-            .setContentText(text)
+            .setContentTitle(if (custom) "${table}번 호출" else "${table}번 ${unit}")
+            .setContentText(if (custom) line else text)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setAutoCancel(true)
@@ -417,7 +457,7 @@ class CallService : Service() {
         nm().notify(nid, n)
 
         // 알림음이 먼저 울린 뒤 음성
-        handler.postDelayed({ speak("${table}번 테이블 ${text}") }, 700)
+        handler.postDelayed({ speak(line) }, 700)
     }
 
     // ---------------------------------------------------------------- 음성
