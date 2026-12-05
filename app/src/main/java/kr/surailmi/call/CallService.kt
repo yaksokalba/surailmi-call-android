@@ -470,6 +470,7 @@ class CallService : Service() {
                 val t = tts
                 if (status == TextToSpeech.SUCCESS && t != null) {
                     val r = t.setLanguage(Locale.KOREAN)
+                    t.setSpeechRate(0.85f)   // 기본 속도의 0.85배
                     Status.ttsOk = !(r == TextToSpeech.LANG_MISSING_DATA ||
                         r == TextToSpeech.LANG_NOT_SUPPORTED)
                     t.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
