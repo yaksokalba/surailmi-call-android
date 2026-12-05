@@ -369,6 +369,7 @@ class CallService : Service() {
         val id = p.optString("id")
         if (id.isEmpty()) return
         if (!claimed.add(id)) return                  // 먼저 누른 사람만 인정, 나중 신호는 무시
+        Status.setBy(id, p.optString("by").trim().take(12).ifEmpty { "직원" })
         if (claimed.size > 100) {
             val it = claimed.iterator()
             it.next()
@@ -455,6 +456,7 @@ class CallService : Service() {
             .setWhen(System.currentTimeMillis())
             .build()
         nm().notify(nid, n)
+        Status.addCall(CallItem(id, table, line, System.currentTimeMillis()))
 
         // 알림음이 먼저 울린 뒤 음성
         handler.postDelayed({ speak(line) }, 700)

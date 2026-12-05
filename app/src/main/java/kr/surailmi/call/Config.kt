@@ -36,4 +36,22 @@ object Prefs {
 object Status {
     @Volatile var text: String = "중지됨"
     @Volatile var ttsOk: Boolean = true
+    @Volatile var ver: Int = 0
+    val calls = java.util.concurrent.CopyOnWriteArrayList<CallItem>()
+
+    fun addCall(c: CallItem) {
+        calls.add(0, c)
+        while (calls.size > 30) calls.removeAt(calls.size - 1)
+        ver++
+    }
+
+    fun setBy(id: String, by: String) {
+        for (c in calls) if (c.id == id) c.by = by
+        ver++
+    }
+}
+
+/** 앱 화면에 보여줄 받은 호출 한 건 */
+class CallItem(val id: String, val table: Int, val line: String, val ts: Long) {
+    @Volatile var by: String = ""
 }
