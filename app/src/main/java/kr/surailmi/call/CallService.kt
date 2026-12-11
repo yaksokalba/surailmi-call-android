@@ -8,7 +8,14 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.Manifest
+import android.content.pm.PackageManager
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
+import android.media.ToneGenerator
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -16,6 +23,7 @@ import android.media.AudioTrack
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -38,6 +46,7 @@ class CallService : Service() {
         const val ACTION_TEST = "kr.surailmi.call.TEST"
         const val ACTION_FCM = "kr.surailmi.call.FCM"          // 호출이 푸시로 도착
         const val ACTION_FCM_ACK = "kr.surailmi.call.FCM_ACK"  // 다른 직원이 "제가 갈게요"를 눌렀다는 푸시
+        const val ACTION_VOICE = "kr.surailmi.call.VOICE"      // 앱 화면의 "말하기" 버튼
         const val CH_LISTEN = "listen"
         const val CH_CALL = "call_v1"
         const val ID_FG = 1
@@ -50,6 +59,12 @@ class CallService : Service() {
         private val notifOf = HashMap<String, Int>()
         private val unitOf = HashMap<String, String>()
         private val customOf = LinkedHashSet<String>()
+
+        // 앱 화면에서 켠 상태(마이크 사용 가능)로 서비스가 떠 있는지
+        @Volatile var micFg = false
+
+        fun micGranted(c: Context) =
+            c.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -73,7 +88,9 @@ class CallService : Service() {
 
     private val stopRun = object : Runnable {
         override fun run() {
-            if (speaking > 0 || pendingSpeak.isNotEmpty() || armId != null || acking) {
+            if (speaking > 0 || pendingSpeak.isNotEmpty() || armId != null || acking || listening ||
+                (micFg && Prefs.earBtn(this@CallService))
+            ) {
                 handler.postDelayed(this, 3000)   // 아직 말하는 중이면 조금 더 기다림
             } else {
                 stopSelf()
@@ -93,11 +110,16 @@ class CallService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // startForegroundService로 시작된 서비스는 5초 안에 반드시 startForeground를 불러야 함
-        startFg()
+        // 앱 화면에서 켠 경우(START/VOICE)만 마이크를 쓸 수 있게 시작함 (안드로이드 규칙)
+        val act = intent?.action
+        val fromApp = act == ACTION_START || act == ACTION_VOICE
+        if (fromApp && Prefs.earBtn(this) && micGranted(this)) micFg = startFg(true)
+        else startFg(micFg)
         if (!Prefs.enabled(this) || Prefs.code(this).isEmpty()) {
             stopSelf()
             return START_NOT_STICKY
         }
+        if (micFg && Prefs.earBtn(this)) idleSession()
         try {
             if (wake == null) {
                 val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -126,6 +148,7 @@ class CallService : Service() {
                 intent.getBooleanExtra("custom", false)
             )
             ACTION_TEST -> announce("test-" + System.currentTimeMillis(), 1, Config.CALL_TEXT, "테이블")
+            ACTION_VOICE -> startVoice()
         }
         handler.removeCallbacks(stopRun)
         handler.postDelayed(stopRun, IDLE_MS)
@@ -133,6 +156,11 @@ class CallService : Service() {
     }
 
     override fun onDestroy() {
+        micFg = false
+        try {
+            endVoice()
+        } catch (e: Exception) {
+        }
         handler.removeCallbacksAndMessages(null)
         try {
             session?.isActive = false
@@ -172,20 +200,32 @@ class CallService : Service() {
         return NotificationCompat.Builder(this, CH_LISTEN)
             .setSmallIcon(R.drawable.ic_stat)
             .setContentTitle("Hey Bell")
-            .setContentText("호출을 알려드리는 중")
+            .setContentText(if (micFg) "대기 중 – 이어폰 두 번 톡: 말하기" else "호출을 알려드리는 중")
             .setOngoing(true)
             .setContentIntent(pi)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
     }
 
-    private fun startFg() {
+    // 결과: 마이크를 쓸 수 있게 시작됐으면 true
+    private fun startFg(mic: Boolean): Boolean {
         val n = ongoing()
         if (Build.VERSION.SDK_INT >= 34) {
+            if (mic) {
+                try {
+                    startForeground(
+                        ID_FG, n,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                    )
+                    return true
+                } catch (e: Exception) {
+                }
+            }
             startForeground(ID_FG, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(ID_FG, n)
+            return false
         }
+        startForeground(ID_FG, n)
+        return mic
     }
 
     // ---------------------------------------------------------------- 호출 처리
@@ -290,7 +330,10 @@ class CallService : Service() {
         val s = session ?: makeSession().also { session = it }
         s.setPlaybackState(
             PlaybackState.Builder()
-                .setActions(PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY_PAUSE)
+                .setActions(
+                    PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
+                        PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_SKIP_TO_NEXT
+                )
                 .setState(PlaybackState.STATE_PLAYING, 0, 1f)
                 .build()
         )
@@ -304,6 +347,10 @@ class CallService : Service() {
     private fun disarm() {
         armId = null
         handler.removeCallbacks(disarmRun)
+        if (micFg && Prefs.earBtn(this)) {
+            idleSession()   // 말하기(두 번 톡)를 위해 계속 받음
+            return
+        }
         try {
             session?.setPlaybackState(
                 PlaybackState.Builder().setState(PlaybackState.STATE_STOPPED, 0, 0f).build()
@@ -311,6 +358,23 @@ class CallService : Service() {
             session?.isActive = false
         } catch (e: Exception) {
         }
+    }
+
+    // 호출이 없을 때: 두 번 톡(다음 곡 버튼)으로 말하기만 받음
+    private fun idleSession() {
+        val s = session ?: makeSession().also { session = it }
+        val first = !s.isActive
+        s.setPlaybackState(
+            PlaybackState.Builder()
+                .setActions(
+                    PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
+                        PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_SKIP_TO_NEXT
+                )
+                .setState(PlaybackState.STATE_PAUSED, 0, 0f)
+                .build()
+        )
+        s.isActive = true
+        if (first) playSilence()
     }
 
     private fun makeSession(): MediaSession {
@@ -330,12 +394,17 @@ class CallService : Service() {
                         if (ev.action == KeyEvent.ACTION_DOWN && ev.repeatCount == 0) onEarButton()
                         true
                     }
+                    KeyEvent.KEYCODE_MEDIA_NEXT -> {
+                        if (ev.action == KeyEvent.ACTION_DOWN && ev.repeatCount == 0) onTalkButton()
+                        true
+                    }
                     else -> false
                 }
             }
 
             override fun onPlay() = onEarButton()
             override fun onPause() = onEarButton()
+            override fun onSkipToNext() = onTalkButton()
         }, handler)
         return s
     }
@@ -384,6 +453,189 @@ class CallService : Service() {
                 handler.removeCallbacks(stopRun)
                 handler.postDelayed(stopRun, IDLE_MS)
             }
+        }
+    }
+
+    // ---------------------------------------------------------------- 말하기: 이어폰에 말하면 카운터 화면에 글자로
+
+    private var rec: SpeechRecognizer? = null
+    private var listening = false
+    private var lastTalk = 0L
+    private var scoUsed = false
+    private val voiceTimeout = Runnable {
+        endVoice()
+        speak("못 알아들었어요. 다시 해 주세요")
+    }
+
+    private fun onTalkButton() {
+        val now = System.currentTimeMillis()
+        if (now - lastTalk < 1500) return
+        lastTalk = now
+        if (!Prefs.earBtn(this)) return
+        startVoice()
+    }
+
+    private fun startVoice() {
+        if (listening) return
+        if (!micFg || !micGranted(this)) {
+            speak("말하기를 쓰려면 앱을 한 번 열어 주세요")
+            return
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            speak("이 폰에서는 음성 인식을 쓸 수 없습니다")
+            return
+        }
+        try {
+            tts?.stop()
+        } catch (e: Exception) {
+        }
+        pendingSpeak.clear()
+        while (speaking > 0) speechDone()
+        listening = true
+        try {
+            wake?.acquire(40000L)
+        } catch (e: Exception) {
+        }
+        handler.removeCallbacks(stopRun)
+        handler.postDelayed(voiceTimeout, 25000)
+        tone(ToneGenerator.TONE_PROP_BEEP, 150)       // "삑": 이제 말하세요
+        handler.postDelayed({
+            if (!listening) return@postDelayed
+            scoOn()                                   // 블루투스 이어폰 마이크로 듣기
+            handler.postDelayed({ if (listening) beginRec() }, if (scoUsed) 900L else 150L)
+        }, 300)
+    }
+
+    private fun beginRec() {
+        try {
+            val r = SpeechRecognizer.createSpeechRecognizer(this)
+            rec = r
+            r.setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {}
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onBufferReceived(buffer: ByteArray?) {}
+                override fun onEndOfSpeech() {}
+                override fun onPartialResults(partialResults: Bundle?) {}
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+
+                override fun onError(error: Int) {
+                    if (!listening) return
+                    endVoice()
+                    if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                        speak("못 알아들었어요. 다시 해 주세요")
+                    } else if (error == SpeechRecognizer.ERROR_NETWORK || error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT) {
+                        speak("인터넷 연결을 확인해 주세요")
+                    } else {
+                        speak("음성 인식에 실패했어요")
+                    }
+                }
+
+                override fun onResults(results: Bundle?) {
+                    if (!listening) return
+                    val t = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()?.trim().orEmpty()
+                    endVoice()
+                    if (t.isEmpty()) speak("못 알아들었어요. 다시 해 주세요") else sendMsg(t)
+                }
+            })
+            val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ko-KR")
+                .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+                .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+            r.startListening(i)
+        } catch (e: Exception) {
+            endVoice()
+            speak("음성 인식에 실패했어요")
+        }
+    }
+
+    private fun endVoice() {
+        listening = false
+        handler.removeCallbacks(voiceTimeout)
+        try {
+            rec?.cancel()
+            rec?.destroy()
+        } catch (e: Exception) {
+        }
+        rec = null
+        scoOff()
+        handler.removeCallbacks(stopRun)
+        handler.postDelayed(stopRun, IDLE_MS)
+    }
+
+    private fun sendMsg(text: String) {
+        val app = applicationContext
+        acking = true   // 보내는 동안 서비스가 꺼지지 않게
+        thread {
+            val r = Fcm.postSync(
+                org.json.JSONObject().put("action", "msg").put("code", Prefs.code(app))
+                    .put("by", Prefs.name(app).ifEmpty { "직원" }.take(12)).put("text", text.take(120))
+            )
+            handler.post {
+                acking = false
+                if (r != null && r.optBoolean("ok", false)) {
+                    tone(ToneGenerator.TONE_PROP_ACK, 300)   // 보냈다는 짧은 소리 (내용은 다시 읽지 않음)
+                } else {
+                    speak("전송 실패")
+                }
+            }
+        }
+    }
+
+    private fun tone(type: Int, ms: Int) {
+        try {
+            val g = ToneGenerator(AudioManager.STREAM_MUSIC, 90)
+            g.startTone(type, ms)
+            handler.postDelayed({ g.release() }, ms + 300L)
+        } catch (e: Exception) {
+        }
+    }
+
+    private fun scoOn() {
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        try {
+            if (Build.VERSION.SDK_INT >= 31) {
+                val d = am.availableCommunicationDevices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+                if (d != null) {
+                    am.mode = AudioManager.MODE_IN_COMMUNICATION
+                    scoUsed = am.setCommunicationDevice(d)
+                    if (!scoUsed) am.mode = AudioManager.MODE_NORMAL
+                }
+            } else {
+                val bt = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                    .any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+                @Suppress("DEPRECATION")
+                if (bt && am.isBluetoothScoAvailableOffCall) {
+                    am.mode = AudioManager.MODE_IN_COMMUNICATION
+                    am.startBluetoothSco()
+                    am.isBluetoothScoOn = true
+                    scoUsed = true
+                }
+            }
+        } catch (e: Exception) {
+            scoUsed = false
+        }
+    }
+
+    private fun scoOff() {
+        if (!scoUsed) return
+        scoUsed = false
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        try {
+            if (Build.VERSION.SDK_INT >= 31) {
+                am.clearCommunicationDevice()
+            } else {
+                @Suppress("DEPRECATION")
+                am.isBluetoothScoOn = false
+                @Suppress("DEPRECATION")
+                am.stopBluetoothSco()
+            }
+            am.mode = AudioManager.MODE_NORMAL
+        } catch (e: Exception) {
         }
     }
 
@@ -456,6 +708,7 @@ class CallService : Service() {
     }
 
     private fun speak(text: String) {
+        if (listening) return
         val t = tts
         if (t == null || !ttsReady) {
             pendingSpeak.add(text)

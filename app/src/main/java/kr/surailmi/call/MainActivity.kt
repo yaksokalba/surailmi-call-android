@@ -54,7 +54,16 @@ class MainActivity : Activity() {
 
     private fun dp(v: Int) = (v * dpv).toInt()
 
-    private fun earLabel() = if (Prefs.earBtn(this)) "이어폰 버튼 응답: 켜짐" else "이어폰 버튼 응답: 꺼짐"
+    private fun earLabel() = if (Prefs.earBtn(this)) "이어폰 버튼: 켜짐" else "이어폰 버튼: 꺼짐"
+
+    // 이어폰 버튼(응답·말하기)을 쓰려면 앱 화면에서 서비스를 켜 둬야 함
+    private fun startLocal(action: String = CallService.ACTION_START) {
+        if (!Prefs.enabled(this)) return
+        try {
+            ContextCompat.startForegroundService(this, Intent(this, CallService::class.java).setAction(action))
+        } catch (e: Exception) {
+        }
+    }
 
     private fun rounded(fill: Int, radius: Int, stroke: Int = 0): GradientDrawable =
         GradientDrawable().apply {
@@ -174,10 +183,22 @@ class MainActivity : Activity() {
             }
         })
 
+        root.addView(button("말하기 (카운터 화면에 글자로)", Color.parseColor("#2e2e36"), TXT) {
+            if (!Prefs.enabled(this)) {
+                Toast.makeText(this, "먼저 시작을 눌러주세요", Toast.LENGTH_SHORT).show()
+            } else if (!CallService.micGranted(this)) {
+                needMic()
+            } else {
+                startLocal(CallService.ACTION_VOICE)
+            }
+        })
+
         root.addView(button(earLabel(), Color.parseColor("#2e2e36"), TXT) {}.also { b ->
             b.setOnClickListener {
-                Prefs.setEarBtn(this, !Prefs.earBtn(this))
+                val on = !Prefs.earBtn(this)
+                Prefs.setEarBtn(this, on)
                 b.text = earLabel()
+                if (on) needMic() else stopService(Intent(this, CallService::class.java))
             }
         })
 
@@ -196,7 +217,9 @@ class MainActivity : Activity() {
         root.addView(TextView(this).apply {
             text = "• 시작을 누르면 앱을 닫거나 화면이 꺼져 있어도 호출이 옵니다 (구글 푸시).\n" +
                 "• 호출이 오면 이어폰으로 음성이 나오고, 여기와 알림창에 \"제가 갈게요\"가 나타납니다.\n" +
-                "• 이어폰 버튼 응답이 켜져 있으면, 호출 뒤 1분 안에 이어폰을 한 번 누르면 \"제가 갈게요\"가 됩니다. 소리 테스트로 미리 확인해 보세요.\n" +
+                "• 이어폰 버튼이 켜져 있으면, 호출 뒤 1분 안에 이어폰을 한 번 톡 하면 \"제가 갈게요\"가 됩니다. 소리 테스트로 미리 확인해 보세요.\n" +
+                "• 이어폰을 두 번 톡 하면 \"삑\" 소리 뒤에 말한 내용이 카운터 화면에 글자로 뜹니다. 보내지면 짧은 소리가 납니다.\n" +
+                "• 음악을 틀면 이어폰 버튼은 음악 앱으로 갑니다. 폰을 다시 켜면 앱을 한 번 열어 주세요.\n" +
                 "• 먼저 누른 사람 이름이 카운터와 다른 직원 폰에 표시됩니다.\n" +
                 "• 갤럭시: 설정 > 배터리 > 백그라운드 사용 제한에서 이 앱을 제한 목록에서 빼주세요."
             textSize = 13f
@@ -295,7 +318,10 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        if (Prefs.enabled(this)) Fcm.register(this)   // 앱을 열 때마다 출근 표시 갱신
+        if (Prefs.enabled(this)) {
+            Fcm.register(this)   // 앱을 열 때마다 출근 표시 갱신
+            if (Prefs.earBtn(this) && CallService.micGranted(this)) startLocal()
+        }
         h.post(tick)
     }
 
@@ -335,10 +361,13 @@ class MainActivity : Activity() {
         }
         Prefs.save(this, c, nameBox.text.toString().trim())
         Prefs.setEnabled(this, true)
+        val want = ArrayList<String>()
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+        ) want.add(Manifest.permission.POST_NOTIFICATIONS)
+        if (Prefs.earBtn(this) && !CallService.micGranted(this)) want.add(Manifest.permission.RECORD_AUDIO)
+        if (want.isNotEmpty()) {
+            requestPermissions(want.toTypedArray(), 1)
             return
         }
         launchService()
@@ -350,11 +379,25 @@ class MainActivity : Activity() {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 2) {
+            if (CallService.micGranted(this)) startLocal()
+            else Toast.makeText(this, "마이크 권한이 있어야 말하기를 쓸 수 있습니다", Toast.LENGTH_SHORT).show()
+            return
+        }
         if (Prefs.enabled(this)) launchService()
+    }
+
+    private fun needMic() {
+        if (CallService.micGranted(this)) {
+            startLocal()
+        } else {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2)
+        }
     }
 
     private fun launchService() {
         Fcm.register(this)   // 구글 푸시 주소 등록 (앱이 꺼져도 호출이 오게)
+        if (Prefs.earBtn(this) && CallService.micGranted(this)) startLocal()
         if (!Prefs.batteryAsked(this)) {
             Prefs.setBatteryAsked(this)
             askBattery()
