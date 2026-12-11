@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "301612195248",
+    "project_id": "hey-call",
+    "storage_bucket": "hey-call.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:301612195248:android:ae6ff5262d673a80ac8a75",
+        "android_client_info": {
+          "package_name": "kr.surailmi.call"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDay7FwolI2zrhVdQ8mT7NRoOgfcmyvSPQ"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
