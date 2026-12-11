@@ -339,6 +339,7 @@ class MainActivity : Activity() {
     }
 
     private fun launchService() {
+        Fcm.register(this)   // 구글 푸시 주소 등록 (앱이 꺼져도 호출이 오게)
         ContextCompat.startForegroundService(
             this,
             Intent(this, CallService::class.java).setAction(CallService.ACTION_START)
@@ -351,6 +352,7 @@ class MainActivity : Activity() {
     }
 
     private fun stopListening() {
+        Fcm.unregister(this)   // 중지하면 푸시도 끊음
         Prefs.setEnabled(this, false)
         stopService(Intent(this, CallService::class.java))
         refresh()

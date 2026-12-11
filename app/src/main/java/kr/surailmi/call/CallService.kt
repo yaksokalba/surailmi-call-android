@@ -44,6 +44,7 @@ class CallService : Service() {
         const val ACTION_START = "kr.surailmi.call.START"
         const val ACTION_ACK = "kr.surailmi.call.ACK"
         const val ACTION_TEST = "kr.surailmi.call.TEST"
+        const val ACTION_FCM = "kr.surailmi.call.FCM"
         const val CH_LISTEN = "listen"
         const val CH_CALL = "call_v1"
         const val ID_FG = 1
@@ -124,6 +125,16 @@ class CallService : Service() {
             val nid = intent?.getIntExtra("nid", 0) ?: 0
             if (id.isNotEmpty()) sendAck(id)
             if (nid != 0) nm().cancel(nid)
+        } else if (act == ACTION_FCM) {
+            // 구글 푸시로 도착한 호출 (실시간 연결로 이미 받은 호출이면 id가 같아서 무시됨)
+            val o = JSONObject()
+                .put("id", intent?.getStringExtra("id") ?: "")
+                .put("table", intent?.getIntExtra("table", 0) ?: 0)
+                .put("text", intent?.getStringExtra("text") ?: "")
+                .put("unit", intent?.getStringExtra("unit") ?: "")
+                .put("say", intent?.getStringExtra("say") ?: "")
+                .put("custom", intent?.getBooleanExtra("custom", false) ?: false)
+            onCall(o)
         } else if (act == ACTION_TEST) {
             announce("test-" + System.currentTimeMillis(), 1, Config.CALL_TEXT, "테이블")
         }
