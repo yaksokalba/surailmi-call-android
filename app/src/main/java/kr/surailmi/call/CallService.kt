@@ -47,6 +47,8 @@ class CallService : Service() {
         const val ACTION_FCM = "kr.surailmi.call.FCM"          // 호출이 푸시로 도착
         const val ACTION_FCM_ACK = "kr.surailmi.call.FCM_ACK"  // 다른 직원이 "제가 갈게요"를 눌렀다는 푸시
         const val ACTION_VOICE = "kr.surailmi.call.VOICE"      // 앱 화면의 "말하기" 버튼
+        const val ACTION_FCM_MSG = "kr.surailmi.call.FCM_MSG"  // 다른 직원이 말한 내용 (무전)
+        private val msgSeen = LinkedHashSet<String>()
         const val CH_LISTEN = "listen"
         const val CH_CALL = "call_v1"
         const val ID_FG = 1
@@ -149,6 +151,11 @@ class CallService : Service() {
             )
             ACTION_TEST -> announce("test-" + System.currentTimeMillis(), 1, Config.CALL_TEXT, "테이블")
             ACTION_VOICE -> startVoice()
+            ACTION_FCM_MSG -> onMsgPush(
+                intent.getStringExtra("id") ?: "",
+                intent.getStringExtra("by") ?: "",
+                intent.getStringExtra("text") ?: ""
+            )
         }
         handler.removeCallbacks(stopRun)
         handler.postDelayed(stopRun, IDLE_MS)
@@ -270,6 +277,33 @@ class CallService : Service() {
             else if (custom) "$by ${table}번 갑니다"
             else "$by ${table}번 $unit 갑니다"
         )
+    }
+
+    // 다른 직원이 말한 내용: 짧은 알림음 뒤에 "이름, 내용"으로 읽어 줌
+    private fun onMsgPush(id: String, byIn: String, textIn: String) {
+        val text = textIn.trim().take(120)
+        if (id.isEmpty() || text.isEmpty() || !msgSeen.add(id)) return
+        if (msgSeen.size > 100) msgSeen.remove(msgSeen.first())
+        val by = byIn.trim().take(12).ifEmpty { "직원" }
+        val nid = 3000 + (msgSeen.size % 50)
+        val open = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        nm().notify(
+            nid,
+            NotificationCompat.Builder(this, CH_CALL)
+                .setSmallIcon(R.drawable.ic_stat)
+                .setContentTitle("$by 님")
+                .setContentText(text)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .setTimeoutAfter(300000)
+                .setContentIntent(open)
+                .build()
+        )
+        handler.postDelayed({ speak("$by, $text") }, 700)
     }
 
     private fun announce(id: String, table: Int, text: String, unit: String, say: String = "", custom: Boolean = false) {
@@ -574,6 +608,7 @@ class CallService : Service() {
             val r = Fcm.postSync(
                 org.json.JSONObject().put("action", "msg").put("code", Prefs.code(app))
                     .put("by", Prefs.name(app).ifEmpty { "직원" }.take(12)).put("text", text.take(120))
+                    .put("cid", Prefs.token(app))
             )
             handler.post {
                 acking = false
@@ -682,7 +717,9 @@ class CallService : Service() {
                 val t = tts
                 if (status == TextToSpeech.SUCCESS && t != null) {
                     val r = t.setLanguage(Locale.KOREAN)
+                    pickVoice(t)
                     t.setSpeechRate(0.85f)   // 기본 속도의 0.85배
+                    t.setPitch(1.0f)
                     Status.ttsOk = !(r == TextToSpeech.LANG_MISSING_DATA ||
                         r == TextToSpeech.LANG_NOT_SUPPORTED)
                     t.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
@@ -704,6 +741,20 @@ class CallService : Service() {
                     Status.ttsOk = false
                 }
             }
+        }
+    }
+
+    // 폰에 있는 한국어 목소리 중 가장 자연스러운(품질 높은) 것을 고름. 같은 품질이면 인터넷이 필요 없는 것
+    private fun pickVoice(t: TextToSpeech) {
+        try {
+            val best = t.voices
+                ?.filter {
+                    it.locale.language == "ko" &&
+                        !it.features.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)
+                }
+                ?.maxWithOrNull(compareBy({ it.quality }, { if (it.isNetworkConnectionRequired) 0 else 1 }))
+            if (best != null) t.voice = best
+        } catch (e: Exception) {
         }
     }
 

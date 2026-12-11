@@ -183,13 +183,25 @@ class MainActivity : Activity() {
             }
         })
 
-        root.addView(button("말하기 (카운터 화면에 글자로)", Color.parseColor("#2e2e36"), TXT) {
+        root.addView(button("말하기 (무전: 카운터 + 다른 직원)", Color.parseColor("#2e2e36"), TXT) {
             if (!Prefs.enabled(this)) {
                 Toast.makeText(this, "먼저 시작을 눌러주세요", Toast.LENGTH_SHORT).show()
             } else if (!CallService.micGranted(this)) {
                 needMic()
             } else {
                 startLocal(CallService.ACTION_VOICE)
+            }
+        })
+
+        root.addView(button("목소리 바꾸기", Color.parseColor("#2e2e36"), TXT) {
+            Toast.makeText(this, "엔진은 Google, 언어는 한국어로 두고 마음에 드는 목소리를 고르세요", Toast.LENGTH_LONG).show()
+            try {
+                startActivity(Intent("com.android.settings.TTS_SETTINGS"))
+            } catch (e: Exception) {
+                try {
+                    startActivity(Intent(Settings.ACTION_SETTINGS))
+                } catch (e2: Exception) {
+                }
             }
         })
 
@@ -218,7 +230,7 @@ class MainActivity : Activity() {
             text = "• 시작을 누르면 앱을 닫거나 화면이 꺼져 있어도 호출이 옵니다 (구글 푸시).\n" +
                 "• 호출이 오면 이어폰으로 음성이 나오고, 여기와 알림창에 \"제가 갈게요\"가 나타납니다.\n" +
                 "• 이어폰 버튼이 켜져 있으면, 호출 뒤 1분 안에 이어폰을 한 번 톡 하면 \"제가 갈게요\"가 됩니다. 소리 테스트로 미리 확인해 보세요.\n" +
-                "• 이어폰을 두 번 톡 하면 \"삑\" 소리 뒤에 말한 내용이 카운터 화면에 글자로 뜹니다. 보내지면 짧은 소리가 납니다.\n" +
+                "• 이어폰을 두 번 톡 하면 \"삑\" 소리 뒤에 말한 내용이 카운터 화면과 다른 직원 이어폰으로 전달됩니다 (무전). 보내지면 짧은 소리가 납니다.\n" +
                 "• 음악을 틀면 이어폰 버튼은 음악 앱으로 갑니다. 폰을 다시 켜면 앱을 한 번 열어 주세요.\n" +
                 "• 먼저 누른 사람 이름이 카운터와 다른 직원 폰에 표시됩니다.\n" +
                 "• 갤럭시: 설정 > 배터리 > 백그라운드 사용 제한에서 이 앱을 제한 목록에서 빼주세요."
