@@ -10,7 +10,11 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioTrack
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -18,8 +22,10 @@ import android.os.Looper
 import android.os.PowerManager
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.view.KeyEvent
 import androidx.core.app.NotificationCompat
 import java.util.Locale
+import kotlin.concurrent.thread
 
 /**
  * 구글 푸시(FCM)가 호출을 가져오면 잠깐 떠서 알림 + 진동 + 한국어 음성으로 알려주고,
@@ -36,6 +42,7 @@ class CallService : Service() {
         const val CH_CALL = "call_v1"
         const val ID_FG = 1
         private const val IDLE_MS = 20000L   // 할 일이 끝나고 이 시간이 지나면 서비스를 끔
+        private const val ARM_MS = 60000L    // 호출 뒤 이 시간 동안 이어폰 버튼으로 "제가 갈게요"를 누를 수 있음
 
         // 서비스가 꺼졌다 켜져도 기억해야 하는 값
         private val seen = LinkedHashSet<String>()
@@ -53,9 +60,20 @@ class CallService : Service() {
     private var focusReq: AudioFocusRequest? = null
     private var wake: PowerManager.WakeLock? = null
 
+    // 이어폰 버튼 응답: 가장 최근 호출 하나를 이어폰 버튼(재생/정지)으로 받음
+    private var session: MediaSession? = null
+    private var armId: String? = null
+    private var armTable = 0
+    private var armUnit = ""
+    private var armCustom = false
+    private var armNid = 0
+    private var acking = false
+    private var lastBtn = 0L
+    private val disarmRun = Runnable { disarm() }
+
     private val stopRun = object : Runnable {
         override fun run() {
-            if (speaking > 0 || pendingSpeak.isNotEmpty()) {
+            if (speaking > 0 || pendingSpeak.isNotEmpty() || armId != null || acking) {
                 handler.postDelayed(this, 3000)   // 아직 말하는 중이면 조금 더 기다림
             } else {
                 stopSelf()
@@ -116,6 +134,12 @@ class CallService : Service() {
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
+        try {
+            session?.isActive = false
+            session?.release()
+        } catch (e: Exception) {
+        }
+        session = null
         try {
             wake?.let { if (it.isHeld) it.release() }
         } catch (e: Exception) {
@@ -194,6 +218,7 @@ class CallService : Service() {
             it.remove()
         }
         val by = byIn.trim().take(12).ifEmpty { "직원" }
+        if (armId == id) disarm()
         Status.setBy(id, by)
         val nid = notifOf.remove(id)
         if (nid != null) nm().cancel(nid)
@@ -250,6 +275,151 @@ class CallService : Service() {
 
         // 알림음이 먼저 울린 뒤 음성
         handler.postDelayed({ speak(line) }, 700)
+        arm(id, table, unit, custom, nid)
+    }
+
+    // ---------------------------------------------------------------- 이어폰 버튼 응답
+
+    private fun arm(id: String, table: Int, unit: String, custom: Boolean, nid: Int) {
+        if (!Prefs.earBtn(this)) return
+        armId = id
+        armTable = table
+        armUnit = unit
+        armCustom = custom
+        armNid = nid
+        val s = session ?: makeSession().also { session = it }
+        s.setPlaybackState(
+            PlaybackState.Builder()
+                .setActions(PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY_PAUSE)
+                .setState(PlaybackState.STATE_PLAYING, 0, 1f)
+                .build()
+        )
+        s.isActive = true
+        handler.removeCallbacks(disarmRun)
+        handler.postDelayed(disarmRun, ARM_MS)
+        playSilence()
+    }
+
+    // 정해진 시간이 지나거나 누군가 응답하면 이어폰 버튼을 음악 앱에 돌려줌
+    private fun disarm() {
+        armId = null
+        handler.removeCallbacks(disarmRun)
+        try {
+            session?.setPlaybackState(
+                PlaybackState.Builder().setState(PlaybackState.STATE_STOPPED, 0, 0f).build()
+            )
+            session?.isActive = false
+        } catch (e: Exception) {
+        }
+    }
+
+    private fun makeSession(): MediaSession {
+        val s = MediaSession(this, "HeyBell")
+        s.setCallback(object : MediaSession.Callback() {
+            override fun onMediaButtonEvent(i: Intent): Boolean {
+                val ev: KeyEvent? = if (Build.VERSION.SDK_INT >= 33) {
+                    i.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    i.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
+                }
+                if (ev == null) return false
+                return when (ev.keyCode) {
+                    KeyEvent.KEYCODE_HEADSETHOOK, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+                    KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                        if (ev.action == KeyEvent.ACTION_DOWN && ev.repeatCount == 0) onEarButton()
+                        true
+                    }
+                    else -> false
+                }
+            }
+
+            override fun onPlay() = onEarButton()
+            override fun onPause() = onEarButton()
+        }, handler)
+        return s
+    }
+
+    private fun onEarButton() {
+        val now = System.currentTimeMillis()
+        if (now - lastBtn < 800) return   // 한 번 누름이 두 번으로 들어오는 것 방지
+        lastBtn = now
+        val id = armId ?: return
+        if (acking) return
+        val table = armTable
+        val unit = armUnit
+        val custom = armCustom
+        val nid = armNid
+        val place = if (custom) "${table}번" else "${table}번 $unit"
+        if (id.startsWith("test-")) {          // 소리 테스트: 서버에 보내지 않음
+            disarm()
+            nm().cancel(nid)
+            speak("이어폰 버튼 확인됐습니다")
+            return
+        }
+        acking = true
+        val app = applicationContext
+        thread {
+            val r = Fcm.sendAck(app, id, table, unit, custom)
+            handler.post {
+                acking = false
+                val me = Prefs.name(app).ifEmpty { "직원" }
+                when {
+                    r == null -> speak("전송 실패. 다시 눌러 주세요")
+                    r.isEmpty() || r == me -> {
+                        claimed.add(id)
+                        Status.setBy(id, me)
+                        nm().cancel(nid)
+                        disarm()
+                        speak("확인. $place 갑니다")
+                    }
+                    else -> {
+                        claimed.add(id)
+                        Status.setBy(id, r)
+                        nm().cancel(nid)
+                        disarm()
+                        speak("$r 님이 이미 갑니다")
+                    }
+                }
+                handler.removeCallbacks(stopRun)
+                handler.postDelayed(stopRun, IDLE_MS)
+            }
+        }
+    }
+
+    // 이어폰 버튼은 '마지막으로 소리를 낸 앱'으로 가므로, 들리지 않는 아주 짧은 소리를 냄
+    private fun playSilence() {
+        try {
+            val rate = 16000
+            val n = rate / 4
+            val at = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(rate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(n * 2)
+                .setTransferMode(AudioTrack.MODE_STATIC)
+                .build()
+            at.write(ShortArray(n), 0, n)
+            at.play()
+            handler.postDelayed({
+                try {
+                    at.stop()
+                } catch (e: Exception) {
+                }
+                at.release()
+            }, 700)
+        } catch (e: Exception) {
+        }
     }
 
     // ---------------------------------------------------------------- 음성
@@ -317,6 +487,7 @@ class CallService : Service() {
                 (getSystemService(Context.AUDIO_SERVICE) as AudioManager).abandonAudioFocusRequest(it)
             }
             focusReq = null
+            if (armId != null) playSilence()   // 음성이 끝난 뒤에도 이어폰 버튼이 이 앱으로 오게
         }
     }
 }

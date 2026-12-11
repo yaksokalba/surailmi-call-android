@@ -19,6 +19,8 @@ object Prefs {
     fun enabled(c: Context): Boolean = sp(c).getBoolean("enabled", false)
     fun token(c: Context): String = sp(c).getString("fcm_token", "") ?: ""
     fun setToken(c: Context, t: String) { sp(c).edit().putString("fcm_token", t).apply() }
+    fun earBtn(c: Context): Boolean = sp(c).getBoolean("ear_btn", true)
+    fun setEarBtn(c: Context, v: Boolean) { sp(c).edit().putBoolean("ear_btn", v).apply() }
     fun batteryAsked(c: Context): Boolean = sp(c).getBoolean("battery_asked", false)
 
     fun save(c: Context, code: String, name: String) {

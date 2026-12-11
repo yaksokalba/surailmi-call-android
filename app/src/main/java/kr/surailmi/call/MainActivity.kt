@@ -54,6 +54,8 @@ class MainActivity : Activity() {
 
     private fun dp(v: Int) = (v * dpv).toInt()
 
+    private fun earLabel() = if (Prefs.earBtn(this)) "이어폰 버튼 응답: 켜짐" else "이어폰 버튼 응답: 꺼짐"
+
     private fun rounded(fill: Int, radius: Int, stroke: Int = 0): GradientDrawable =
         GradientDrawable().apply {
             setColor(fill)
@@ -172,6 +174,13 @@ class MainActivity : Activity() {
             }
         })
 
+        root.addView(button(earLabel(), Color.parseColor("#2e2e36"), TXT) {}.also { b ->
+            b.setOnClickListener {
+                Prefs.setEarBtn(this, !Prefs.earBtn(this))
+                b.text = earLabel()
+            }
+        })
+
         root.addView(button("배터리 제한 해제 (꼭 해주세요)", Color.parseColor("#2e2e36"), TXT) { askBattery() })
 
         root.addView(TextView(this).apply {
@@ -187,6 +196,7 @@ class MainActivity : Activity() {
         root.addView(TextView(this).apply {
             text = "• 시작을 누르면 앱을 닫거나 화면이 꺼져 있어도 호출이 옵니다 (구글 푸시).\n" +
                 "• 호출이 오면 이어폰으로 음성이 나오고, 여기와 알림창에 \"제가 갈게요\"가 나타납니다.\n" +
+                "• 이어폰 버튼 응답이 켜져 있으면, 호출 뒤 1분 안에 이어폰을 한 번 누르면 \"제가 갈게요\"가 됩니다. 소리 테스트로 미리 확인해 보세요.\n" +
                 "• 먼저 누른 사람 이름이 카운터와 다른 직원 폰에 표시됩니다.\n" +
                 "• 갤럭시: 설정 > 배터리 > 백그라운드 사용 제한에서 이 앱을 제한 목록에서 빼주세요."
             textSize = 13f
