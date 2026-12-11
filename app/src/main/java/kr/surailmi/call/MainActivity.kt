@@ -185,7 +185,7 @@ class MainActivity : Activity() {
         root.addView(callsBox)
 
         root.addView(TextView(this).apply {
-            text = "• 시작을 누르면 화면이 꺼져 있어도 호출을 기다립니다.\n" +
+            text = "• 시작을 누르면 앱을 닫거나 화면이 꺼져 있어도 호출이 옵니다 (구글 푸시).\n" +
                 "• 호출이 오면 이어폰으로 음성이 나오고, 여기와 알림창에 \"제가 갈게요\"가 나타납니다.\n" +
                 "• 먼저 누른 사람 이름이 카운터와 다른 직원 폰에 표시됩니다.\n" +
                 "• 갤럭시: 설정 > 배터리 > 백그라운드 사용 제한에서 이 앱을 제한 목록에서 빼주세요."
@@ -270,17 +270,22 @@ class MainActivity : Activity() {
             Toast.makeText(this, "먼저 시작을 눌러주세요", Toast.LENGTH_SHORT).show()
             return
         }
-        ContextCompat.startForegroundService(
-            this,
-            Intent(this, CallService::class.java)
-                .setAction(CallService.ACTION_ACK)
-                .putExtra("id", c.id)
-                .putExtra("nid", 1000 + c.table)
-        )
+        Thread {
+            val r = Fcm.sendAck(this, c.id, c.table, c.unit, c.custom)
+            runOnUiThread {
+                if (r == null) {
+                    Toast.makeText(this, "전송 실패 – 다시 눌러주세요", Toast.LENGTH_SHORT).show()
+                } else {
+                    Status.setBy(c.id, if (r.isEmpty()) Prefs.name(this).ifEmpty { "직원" } else r)
+                    (getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager).cancel(1000 + c.table)
+                }
+            }
+        }.start()
     }
 
     override fun onResume() {
         super.onResume()
+        if (Prefs.enabled(this)) Fcm.register(this)   // 앱을 열 때마다 출근 표시 갱신
         h.post(tick)
     }
 
@@ -304,7 +309,7 @@ class MainActivity : Activity() {
         }
         statusView.text = sb.toString()
         (dot.background as? GradientDrawable)?.setColor(
-            if (on && Status.text.startsWith("연결됨")) GREEN else RED
+            if (on && Status.text.startsWith("푸시 연결됨")) GREEN else RED
         )
         if (shownVer != Status.ver) {
             shownVer = Status.ver
@@ -340,10 +345,6 @@ class MainActivity : Activity() {
 
     private fun launchService() {
         Fcm.register(this)   // 구글 푸시 주소 등록 (앱이 꺼져도 호출이 오게)
-        ContextCompat.startForegroundService(
-            this,
-            Intent(this, CallService::class.java).setAction(CallService.ACTION_START)
-        )
         if (!Prefs.batteryAsked(this)) {
             Prefs.setBatteryAsked(this)
             askBattery()
@@ -354,6 +355,7 @@ class MainActivity : Activity() {
     private fun stopListening() {
         Fcm.unregister(this)   // 중지하면 푸시도 끊음
         Prefs.setEnabled(this, false)
+        Status.text = "중지됨"
         stopService(Intent(this, CallService::class.java))
         refresh()
     }

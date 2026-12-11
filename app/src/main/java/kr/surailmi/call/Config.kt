@@ -17,6 +17,8 @@ object Prefs {
     fun code(c: Context): String = sp(c).getString("code", "") ?: ""
     fun name(c: Context): String = sp(c).getString("name", "") ?: ""
     fun enabled(c: Context): Boolean = sp(c).getBoolean("enabled", false)
+    fun token(c: Context): String = sp(c).getString("fcm_token", "") ?: ""
+    fun setToken(c: Context, t: String) { sp(c).edit().putString("fcm_token", t).apply() }
     fun batteryAsked(c: Context): Boolean = sp(c).getBoolean("battery_asked", false)
 
     fun save(c: Context, code: String, name: String) {
@@ -54,4 +56,6 @@ object Status {
 /** 앱 화면에 보여줄 받은 호출 한 건 */
 class CallItem(val id: String, val table: Int, val line: String, val ts: Long) {
     @Volatile var by: String = ""
+    @Volatile var unit: String = ""
+    @Volatile var custom: Boolean = false
 }

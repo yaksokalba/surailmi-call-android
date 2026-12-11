@@ -12,11 +12,15 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
-/** 구글 푸시(FCM): 앱이 꺼져 있거나 화면이 잠겨도 호출이 오면 폰을 깨움 */
+/** 구글 푸시(FCM): 앱이 꺼져 있거나 화면이 잠겨도 호출이 오면 폰을 깨움. 서버와 항상 연결해 둘 필요가 없음 */
 object Fcm {
-    private val http = OkHttpClient()
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .build()
 
     private fun ready(c: Context): Boolean = try {
         FirebaseApp.getApps(c).isNotEmpty() || FirebaseApp.initializeApp(c) != null
@@ -24,68 +28,104 @@ object Fcm {
         false
     }
 
-    private fun post(body: JSONObject) {
-        thread {
-            try {
-                val req = Request.Builder()
-                    .url("https://${Config.HOST}/functions/v1/shop")
-                    .header("apikey", Config.KEY)
-                    .header("Authorization", "Bearer ${Config.KEY}")
-                    .post(body.toString().toRequestBody("application/json".toMediaType()))
-                    .build()
-                http.newCall(req).execute().close()
-            } catch (e: Exception) {
+    /** 서버에 요청 보내고 결과(JSON)를 돌려줌. 실패하면 null. 반드시 백그라운드 스레드에서 호출 */
+    fun postSync(body: JSONObject): JSONObject? {
+        return try {
+            val req = Request.Builder()
+                .url("https://${Config.HOST}/functions/v1/shop")
+                .header("apikey", Config.KEY)
+                .header("Authorization", "Bearer ${Config.KEY}")
+                .post(body.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            http.newCall(req).execute().use { r ->
+                val txt = r.body?.string() ?: "{}"
+                if (!r.isSuccessful) null else JSONObject(txt)
             }
+        } catch (e: Exception) {
+            null
         }
     }
 
-    /** 이 폰의 푸시 주소를 서버에 등록 (매장 코드와 내 이름과 함께) */
+    /** 이 폰의 푸시 주소를 서버에 등록 (출근 표시). 앱을 열 때마다 다시 불러서 시간을 갱신함 */
     fun register(c: Context) {
-        val code = Prefs.code(c)
-        if (code.isEmpty() || !ready(c)) return
+        val app = c.applicationContext
+        val code = Prefs.code(app)
+        if (code.isEmpty()) return
+        if (!ready(app)) {
+            Status.text = "푸시 준비 안 됨 (앱 설정 파일 없음)"
+            return
+        }
+        if (Status.text == "중지됨" || Status.text.isEmpty()) Status.text = "푸시 등록 중…"
         try {
-            FirebaseMessaging.getInstance().token.addOnSuccessListener { token ->
-                if (token.isNullOrEmpty()) return@addOnSuccessListener
-                post(
-                    JSONObject().put("action", "subscribe_fcm").put("code", code)
-                        .put("name", Prefs.name(c).take(12)).put("token", token)
-                )
-            }
+            FirebaseMessaging.getInstance().token
+                .addOnSuccessListener { token ->
+                    if (token.isNullOrEmpty()) return@addOnSuccessListener
+                    Prefs.setToken(app, token)
+                    thread {
+                        val r = postSync(
+                            JSONObject().put("action", "subscribe_fcm").put("code", code)
+                                .put("name", Prefs.name(app).take(12)).put("token", token)
+                        )
+                        Status.text = if (r != null && Prefs.enabled(app)) "푸시 연결됨 – 호출을 기다리는 중"
+                        else if (Prefs.enabled(app)) "푸시 등록 실패 – 인터넷을 확인해주세요" else "중지됨"
+                        Status.ver++
+                    }
+                }
+                .addOnFailureListener {
+                    Status.text = "푸시 등록 실패 – 인터넷을 확인해주세요"
+                    Status.ver++
+                }
         } catch (e: Exception) {
         }
     }
 
-    /** "중지"를 누르면 서버에서도 이 폰의 푸시 주소를 지움 */
+    /** "중지"를 누르면 서버에서도 이 폰의 푸시 주소를 지움 (카운터 직원 목록에서도 사라짐) */
     fun unregister(c: Context) {
-        val code = Prefs.code(c)
-        if (code.isEmpty() || !ready(c)) return
-        try {
-            FirebaseMessaging.getInstance().token.addOnSuccessListener { token ->
-                if (token.isNullOrEmpty()) return@addOnSuccessListener
-                post(JSONObject().put("action", "unsubscribe_fcm").put("code", code).put("token", token))
-            }
-        } catch (e: Exception) {
+        val app = c.applicationContext
+        val code = Prefs.code(app)
+        val token = Prefs.token(app)
+        if (code.isEmpty() || token.isEmpty()) return
+        thread {
+            postSync(JSONObject().put("action", "unsubscribe_fcm").put("code", code).put("token", token))
         }
+    }
+
+    /** "제가 갈게요": 서버가 먼저 누른 사람을 정함. 결과: 내가 먼저면 "", 졌으면 이긴 사람 이름, 실패하면 null */
+    fun sendAck(c: Context, id: String, table: Int, unit: String, custom: Boolean): String? {
+        val app = c.applicationContext
+        val name = Prefs.name(app).ifEmpty { "직원" }.take(12)
+        val r = postSync(
+            JSONObject().put("action", "ack").put("code", Prefs.code(app)).put("id", id)
+                .put("by", name).put("cid", Prefs.token(app)).put("table", table)
+                .put("unit", unit).put("custom", custom)
+        ) ?: return null
+        return if (r.optBoolean("won", false)) "" else r.optString("by", "직원").ifEmpty { "직원" }
     }
 }
 
 class HeyBellFcm : FirebaseMessagingService() {
     override fun onNewToken(token: String) {
+        Prefs.setToken(this, token)
         if (Prefs.enabled(this)) Fcm.register(this)
     }
 
     override fun onMessageReceived(m: RemoteMessage) {
         if (!Prefs.enabled(this) || Prefs.code(this).isEmpty()) return
         val d = m.data
-        if (d["type"] != "call") return
+        val type = d["type"] ?: return
         val i = Intent(this, CallService::class.java)
-            .setAction(CallService.ACTION_FCM)
             .putExtra("id", d["id"] ?: return)
             .putExtra("table", (d["table"] ?: "0").toIntOrNull() ?: 0)
-            .putExtra("text", d["text"] ?: "")
             .putExtra("unit", d["unit"] ?: "")
-            .putExtra("say", d["say"] ?: "")
             .putExtra("custom", d["custom"] == "1")
+        when (type) {
+            "call" -> i.setAction(CallService.ACTION_FCM)
+                .putExtra("text", d["text"] ?: "")
+                .putExtra("say", d["say"] ?: "")
+            "ack" -> i.setAction(CallService.ACTION_FCM_ACK)
+                .putExtra("by", d["by"] ?: "")
+            else -> return
+        }
         try {
             ContextCompat.startForegroundService(this, i)
         } catch (e: Exception) {
