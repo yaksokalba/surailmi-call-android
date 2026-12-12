@@ -43,6 +43,14 @@ object Status {
     @Volatile var text: String = "중지됨"
     @Volatile var ttsOk: Boolean = true
     @Volatile var ver: Int = 0
+    @Volatile var keyText: String = ""   // 점검용: 마지막으로 받은 이어폰 버튼
+    @Volatile var keyCount: Int = 0
+
+    fun noteKey(name: String) {
+        val f = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.KOREA).format(java.util.Date())
+        keyCount++
+        keyText = "$name ($f, 총 ${keyCount}회)"
+    }
     val calls = java.util.concurrent.CopyOnWriteArrayList<CallItem>()
 
     fun addCall(c: CallItem) {

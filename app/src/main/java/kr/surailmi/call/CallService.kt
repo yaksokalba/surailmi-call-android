@@ -545,6 +545,18 @@ class CallService : Service() {
                     i.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
                 }
                 if (ev == null) return false
+                if (ev.action == KeyEvent.ACTION_DOWN && ev.repeatCount == 0) {
+                    Status.noteKey(
+                        when (ev.keyCode) {
+                            KeyEvent.KEYCODE_HEADSETHOOK -> "한 번 톡 (HEADSETHOOK)"
+                            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> "한 번 톡 (재생/정지)"
+                            KeyEvent.KEYCODE_MEDIA_PLAY -> "재생"
+                            KeyEvent.KEYCODE_MEDIA_PAUSE -> "정지"
+                            KeyEvent.KEYCODE_MEDIA_NEXT -> "두 번 톡 (다음 곡)"
+                            else -> "기타 키 ${ev.keyCode}"
+                        }
+                    )
+                }
                 return when (ev.keyCode) {
                     KeyEvent.KEYCODE_HEADSETHOOK, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
                     KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE -> {
@@ -559,9 +571,9 @@ class CallService : Service() {
                 }
             }
 
-            override fun onPlay() = onEarButton()
-            override fun onPause() = onEarButton()
-            override fun onSkipToNext() = onTalkButton()
+            override fun onPlay() { Status.noteKey("재생 (onPlay)"); onEarButton() }
+            override fun onPause() { Status.noteKey("정지 (onPause)"); onEarButton() }
+            override fun onSkipToNext() { Status.noteKey("다음 곡 (onSkipToNext)"); onTalkButton() }
         }, handler)
         return s
     }

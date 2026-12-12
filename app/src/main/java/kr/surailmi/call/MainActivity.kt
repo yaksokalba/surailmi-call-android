@@ -46,6 +46,7 @@ class MainActivity : Activity() {
     private lateinit var codeBox: EditText
     private lateinit var nameBox: EditText
     private lateinit var statusView: TextView
+    private lateinit var keyView: TextView
     private lateinit var toggle: Button
     private lateinit var dot: View
     private lateinit var callsBox: LinearLayout
@@ -170,6 +171,12 @@ class MainActivity : Activity() {
             setPadding(0, dp(18), 0, dp(2))
         }
         root.addView(statusView)
+        keyView = TextView(this).apply {
+            textSize = 13f
+            setTextColor(SUB)
+            setPadding(0, dp(2), 0, dp(6))
+        }
+        root.addView(keyView)
 
         toggle = button("시작", AMBER, Color.parseColor("#1b1b1f")) {
             if (Prefs.enabled(this)) stopListening() else begin()
@@ -389,6 +396,7 @@ class MainActivity : Activity() {
             sb.append("\n⚠ 알림 권한이 꺼져 있습니다. 폰 설정에서 이 앱의 알림을 허용해주세요.")
         }
         statusView.text = sb.toString()
+        keyView.text = "🎧 마지막 이어폰 신호: " + (if (Status.keyText.isEmpty()) "아직 없음 (이어폰을 톡 해 보세요)" else Status.keyText)
         (dot.background as? GradientDrawable)?.setColor(
             if (on && Status.text.startsWith("푸시 연결됨")) GREEN else RED
         )
