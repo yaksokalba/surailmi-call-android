@@ -634,11 +634,11 @@ class CallService : Service() {
                     if (!listening) return
                     endVoice()
                     if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
-                        speak(Tr.s(Prefs.lang(this), "noHear"))
+                        speak(Tr.s(Prefs.lang(this@CallService), "noHear"))
                     } else if (error == SpeechRecognizer.ERROR_NETWORK || error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT) {
-                        speak(Tr.s(Prefs.lang(this), "net"))
+                        speak(Tr.s(Prefs.lang(this@CallService), "net"))
                     } else {
-                        speak(Tr.s(Prefs.lang(this), "sttFail"))
+                        speak(Tr.s(Prefs.lang(this@CallService), "sttFail"))
                     }
                 }
 
@@ -647,12 +647,12 @@ class CallService : Service() {
                     val t = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         ?.firstOrNull()?.trim().orEmpty()
                     endVoice()
-                    if (t.isEmpty()) speak(Tr.s(Prefs.lang(this), "noHear")) else sendMsg(t)
+                    if (t.isEmpty()) speak(Tr.s(Prefs.lang(this@CallService), "noHear")) else sendMsg(t)
                 }
             })
             val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
                 .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                .putExtra(RecognizerIntent.EXTRA_LANGUAGE, Tr.sttTag(Prefs.lang(this)))
+                .putExtra(RecognizerIntent.EXTRA_LANGUAGE, Tr.sttTag(Prefs.lang(this@CallService)))
                 .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
                 .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
                 .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
