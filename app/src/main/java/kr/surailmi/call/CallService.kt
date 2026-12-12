@@ -177,6 +177,7 @@ class CallService : Service() {
 
     override fun onDestroy() {
         micFg = false
+        handler.removeCallbacks(idleRefresh)
         stopIdleLoop()
         try {
             endVoice()
@@ -485,10 +486,36 @@ class CallService : Service() {
         )
         s.isActive = true
         if (first) playSilence()
+        handler.removeCallbacks(idleRefresh)
+        handler.postDelayed(idleRefresh, 15000)
         startIdleLoop()   // 대기 중에도 "재생 중"으로 있어야 이어폰 버튼이 계속 이 앱으로 옴
     }
 
     private var idleTrack: AudioTrack? = null
+
+    // 대기 중에도 15초마다 "방금 소리를 낸 앱"처럼 다시 알려서, 호출 직후와 같은 버튼 우선순위를 유지함
+    private val idleRefresh = object : Runnable {
+        override fun run() {
+            if (!(micFg && Prefs.earBtn(this@CallService))) return
+            if (!listening && armId == null && speaking == 0) {
+                try {
+                    val s = session
+                    if (s != null) {
+                        val acts = PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
+                            PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_SKIP_TO_NEXT
+                        s.setPlaybackState(PlaybackState.Builder().setActions(acts)
+                            .setState(PlaybackState.STATE_PAUSED, 0, 0f).build())
+                        s.setPlaybackState(PlaybackState.Builder().setActions(acts)
+                            .setState(PlaybackState.STATE_PLAYING, 0, 1f).build())
+                        s.isActive = true
+                    }
+                    playSilence()
+                } catch (e: Exception) {
+                }
+            }
+            handler.postDelayed(this, 15000)
+        }
+    }
 
     private fun startIdleLoop() {
         if (idleTrack != null || listening) return
