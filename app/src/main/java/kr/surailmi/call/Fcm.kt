@@ -122,11 +122,16 @@ class HeyBellFcm : FirebaseMessagingService() {
             "call" -> i.setAction(CallService.ACTION_FCM)
                 .putExtra("text", d["text"] ?: "")
                 .putExtra("say", d["say"] ?: "")
+                .putExtra("trs", d["trs"] ?: "")
+                .putExtra("lbl", d["lbl"] ?: "")
+                .putExtra("to", d["to"] ?: "")
             "ack" -> i.setAction(CallService.ACTION_FCM_ACK)
                 .putExtra("by", d["by"] ?: "")
             "msg" -> i.setAction(CallService.ACTION_FCM_MSG)
                 .putExtra("by", d["by"] ?: "")
                 .putExtra("text", d["text"] ?: "")
+                .putExtra("lang", d["lang"] ?: "ko")
+                .putExtra("ko", d["ko"] ?: "")
             else -> return
         }
         try {

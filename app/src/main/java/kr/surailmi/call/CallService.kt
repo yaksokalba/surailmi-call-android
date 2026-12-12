@@ -139,6 +139,9 @@ class CallService : Service() {
                     .put("text", intent.getStringExtra("text") ?: "")
                     .put("unit", intent.getStringExtra("unit") ?: "")
                     .put("say", intent.getStringExtra("say") ?: "")
+                    .put("trs", intent.getStringExtra("trs") ?: "")
+                    .put("lbl", intent.getStringExtra("lbl") ?: "")
+                    .put("to", intent.getStringExtra("to") ?: "")
                     .put("custom", intent.getBooleanExtra("custom", false))
                 onCall(o)
             }
@@ -149,12 +152,22 @@ class CallService : Service() {
                 intent.getStringExtra("unit") ?: "",
                 intent.getBooleanExtra("custom", false)
             )
-            ACTION_TEST -> announce("test-" + System.currentTimeMillis(), 1, Config.CALL_TEXT, "테이블")
+            ACTION_TEST -> {
+                val lg = Prefs.lang(this)
+                val tid = "test-" + System.currentTimeMillis()
+                when (lg) {
+                    "vi" -> announce(tid, 1, "Xin dọn bàn", "테이블", "Bàn số 1, xin dọn bàn", false, "Bàn")
+                    "en" -> announce(tid, 1, "Please clear", "테이블", "Table 1, please clear the table", false, "Table")
+                    else -> announce(tid, 1, Config.CALL_TEXT, "테이블")
+                }
+            }
             ACTION_VOICE -> startVoice()
             ACTION_FCM_MSG -> onMsgPush(
                 intent.getStringExtra("id") ?: "",
                 intent.getStringExtra("by") ?: "",
-                intent.getStringExtra("text") ?: ""
+                intent.getStringExtra("text") ?: "",
+                intent.getStringExtra("lang") ?: "ko",
+                intent.getStringExtra("ko") ?: ""
             )
         }
         handler.removeCallbacks(stopRun)
@@ -252,7 +265,39 @@ class CallService : Service() {
         val unit = p.optString("unit").trim().take(8).ifEmpty { "테이블" }
         val say = p.optString("say").trim().take(80)
         val custom = p.optBoolean("custom", false)
-        announce(id, table, text, unit, say, custom)
+        val lg = Prefs.lang(this)
+        if (lg == "ko") {
+            announce(id, table, text, unit, say, custom)
+            return
+        }
+        // 외국인 직원: 사장님이 입력한 번역 문구가 있으면 그걸 쓰고, 없으면 폰에서 자동 번역
+        val to = p.optString("to").trim().take(12)
+        val lbl = p.optString("lbl").trim().take(40)
+        var tt = ""
+        var uu = ""
+        try {
+            val o = org.json.JSONObject(p.optString("trs").ifEmpty { "{}" }).optJSONObject(lg)
+            if (o != null) { tt = o.optString("t").trim().take(80); uu = o.optString("u").trim().take(20) }
+        } catch (e: Exception) {
+        }
+        val pre = if (to.isNotEmpty()) "$to, " else ""
+        if (tt.isNotEmpty()) {
+            val n = table
+            val body = when {
+                custom -> if (lg == "vi") "Số $n, $tt" else "Number $n, $tt"
+                lbl.isNotEmpty() && uu.isEmpty() -> tt
+                lg == "vi" -> "${uu.ifEmpty { "Bàn" }} số $n, $tt"
+                else -> "${uu.ifEmpty { "Table" }} $n, $tt"
+            }
+            announce(id, table, tt, unit, pre + body, custom, uu)
+        } else {
+            val src = say.ifEmpty { "${table}번 $unit $text" }
+            acking = true
+            Tr.translate("ko", lg, src) { r ->
+                acking = false
+                announce(id, table, r ?: text, unit, r ?: src, custom, "", r == null)
+            }
+        }
     }
 
     // 다른 직원이 먼저 "제가 갈게요"를 눌렀다는 알림
@@ -272,6 +317,15 @@ class CallService : Service() {
         val table = if (tableIn > 0) tableIn else 0
         val unit = unitIn.trim().take(8).ifEmpty { unitOf[id] ?: "테이블" }
         val custom = customIn || customOf.contains(id)
+        val lg = Prefs.lang(this)
+        if (lg != "ko") {
+            val loc = unitLocOf[id] ?: ""
+            speak(
+                if (table <= 0) Tr.s(lg, "byGo", by)
+                else Tr.s(lg, "byGoPlace", by, if (custom) "$table" else "$loc $table".trim())
+            )
+            return
+        }
         speak(
             if (table <= 0) "$by 갑니다"
             else if (custom) "$by ${table}번 갑니다"
@@ -280,7 +334,7 @@ class CallService : Service() {
     }
 
     // 다른 직원이 말한 내용: 짧은 알림음 뒤에 "이름, 내용"으로 읽어 줌
-    private fun onMsgPush(id: String, byIn: String, textIn: String) {
+    private fun onMsgPush(id: String, byIn: String, textIn: String, lang: String = "ko", koIn: String = "") {
         val text = textIn.trim().take(120)
         if (id.isEmpty() || text.isEmpty() || !msgSeen.add(id)) return
         if (msgSeen.size > 100) msgSeen.remove(msgSeen.first())
@@ -303,13 +357,31 @@ class CallService : Service() {
                 .setContentIntent(open)
                 .build()
         )
-        handler.postDelayed({ speak("$by, $text") }, 700)
+        val my = Prefs.lang(this)
+        val ko = koIn.trim().take(160)
+        val korean = if (lang == "ko") text else ko
+        when {
+            lang == my -> handler.postDelayed({ speak("$by, $text", my) }, 700)
+            my == "ko" -> handler.postDelayed({ speak("$by, ${ko.ifEmpty { text }}", if (ko.isEmpty()) lang else "ko") }, 700)
+            korean.isEmpty() -> handler.postDelayed({ speak("$by, $text", lang) }, 700)
+            else -> {
+                acking = true
+                Tr.translate("ko", my, korean) { r ->
+                    acking = false
+                    handler.postDelayed({
+                        if (r != null) speak("$by, $r", my) else speak("$by, $korean", "ko")
+                    }, 700)
+                }
+            }
+        }
     }
 
-    private fun announce(id: String, table: Int, text: String, unit: String, say: String = "", custom: Boolean = false) {
+    private fun announce(id: String, table: Int, text: String, unit: String, say: String = "", custom: Boolean = false, unitLoc: String = "", sayKo: Boolean = false) {
         val nid = 1000 + table
         notifOf[id] = nid
         unitOf[id] = unit
+        unitLocOf[id] = unitLoc
+        if (unitLocOf.size > 100) unitLocOf.remove(unitLocOf.keys.first())
         if (custom) customOf.add(id)
         if (customOf.size > 100) customOf.remove(customOf.first())
         if (unitOf.size > 100) unitOf.remove(unitOf.keys.first())
@@ -331,8 +403,11 @@ class CallService : Service() {
         )
         val n = NotificationCompat.Builder(this, CH_CALL)
             .setSmallIcon(R.drawable.ic_stat)
-            .setContentTitle(if (custom) "${table}번 호출" else "${table}번 ${unit}")
-            .setContentText(if (custom) line else text)
+            .setContentTitle(
+                if (Prefs.lang(this) != "ko") (if (custom || unitLoc.isEmpty()) "$table" else "$unitLoc $table")
+                else if (custom) "${table}번 호출" else "${table}번 ${unit}"
+            )
+            .setContentText(if (custom || Prefs.lang(this) != "ko") line else text)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setAutoCancel(true)
@@ -348,7 +423,7 @@ class CallService : Service() {
         Status.addCall(item)
 
         // 알림음이 먼저 울린 뒤 음성
-        handler.postDelayed({ speak(line) }, 700)
+        handler.postDelayed({ speak(line, if (sayKo) "ko" else Prefs.lang(this)) }, 700)
         arm(id, table, unit, custom, nid)
     }
 
@@ -453,11 +528,12 @@ class CallService : Service() {
         val unit = armUnit
         val custom = armCustom
         val nid = armNid
-        val place = if (custom) "${table}번" else "${table}번 $unit"
+        val lg = Prefs.lang(this)
+        val placeLoc = if (lg == "ko") (if (custom) "${table}번" else "${table}번 $unit") else (if (custom) "$table" else "${unitLocOf[id] ?: ""} $table".trim())
         if (id.startsWith("test-")) {          // 소리 테스트: 서버에 보내지 않음
             disarm()
             nm().cancel(nid)
-            speak("이어폰 버튼 확인됐습니다")
+            speak(Tr.s(Prefs.lang(this), "earOk"))
             return
         }
         acking = true
@@ -468,20 +544,20 @@ class CallService : Service() {
                 acking = false
                 val me = Prefs.name(app).ifEmpty { "직원" }
                 when {
-                    r == null -> speak("전송 실패. 다시 눌러 주세요")
+                    r == null -> speak(Tr.s(Prefs.lang(this), "sendFailRetry"))
                     r.isEmpty() || r == me -> {
                         claimed.add(id)
                         Status.setBy(id, me)
                         nm().cancel(nid)
                         disarm()
-                        speak("확인. $place 갑니다")
+                        speak(Tr.s(Prefs.lang(this), "going", placeLoc))
                     }
                     else -> {
                         claimed.add(id)
                         Status.setBy(id, r)
                         nm().cancel(nid)
                         disarm()
-                        speak("$r 님이 이미 갑니다")
+                        speak(Tr.s(Prefs.lang(this), "already", r))
                     }
                 }
                 handler.removeCallbacks(stopRun)
@@ -492,13 +568,14 @@ class CallService : Service() {
 
     // ---------------------------------------------------------------- 말하기: 이어폰에 말하면 카운터 화면에 글자로
 
+    private val unitLocOf = LinkedHashMap<String, String>()
     private var rec: SpeechRecognizer? = null
     private var listening = false
     private var lastTalk = 0L
     private var scoUsed = false
     private val voiceTimeout = Runnable {
         endVoice()
-        speak("못 알아들었어요. 다시 해 주세요")
+        speak(Tr.s(Prefs.lang(this), "noHear"))
     }
 
     private fun onTalkButton() {
@@ -512,11 +589,11 @@ class CallService : Service() {
     private fun startVoice() {
         if (listening) return
         if (!micFg || !micGranted(this)) {
-            speak("말하기를 쓰려면 앱을 한 번 열어 주세요")
+            speak(Tr.s(Prefs.lang(this), "needApp"))
             return
         }
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            speak("이 폰에서는 음성 인식을 쓸 수 없습니다")
+            speak(Tr.s(Prefs.lang(this), "noStt"))
             return
         }
         try {
@@ -557,11 +634,11 @@ class CallService : Service() {
                     if (!listening) return
                     endVoice()
                     if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
-                        speak("못 알아들었어요. 다시 해 주세요")
+                        speak(Tr.s(Prefs.lang(this), "noHear"))
                     } else if (error == SpeechRecognizer.ERROR_NETWORK || error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT) {
-                        speak("인터넷 연결을 확인해 주세요")
+                        speak(Tr.s(Prefs.lang(this), "net"))
                     } else {
-                        speak("음성 인식에 실패했어요")
+                        speak(Tr.s(Prefs.lang(this), "sttFail"))
                     }
                 }
 
@@ -570,12 +647,12 @@ class CallService : Service() {
                     val t = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         ?.firstOrNull()?.trim().orEmpty()
                     endVoice()
-                    if (t.isEmpty()) speak("못 알아들었어요. 다시 해 주세요") else sendMsg(t)
+                    if (t.isEmpty()) speak(Tr.s(Prefs.lang(this), "noHear")) else sendMsg(t)
                 }
             })
             val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
                 .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ko-KR")
+                .putExtra(RecognizerIntent.EXTRA_LANGUAGE, Tr.sttTag(Prefs.lang(this)))
                 .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
                 .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
                 .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
@@ -583,7 +660,7 @@ class CallService : Service() {
             r.startListening(i)
         } catch (e: Exception) {
             endVoice()
-            speak("음성 인식에 실패했어요")
+            speak(Tr.s(Prefs.lang(this), "sttFail"))
         }
     }
 
@@ -602,12 +679,19 @@ class CallService : Service() {
     }
 
     private fun sendMsg(text: String) {
-        val app = applicationContext
+        val my = Prefs.lang(this)
         acking = true   // 보내는 동안 서비스가 꺼지지 않게
+        if (my == "ko") { postMsg(text, "ko", ""); return }
+        Tr.translate(my, "ko", text) { ko -> postMsg(text, my, ko ?: "") }   // 카운터는 한국어로 보여줌
+    }
+
+    private fun postMsg(text: String, lang: String, ko: String) {
+        val app = applicationContext
         thread {
             val r = Fcm.postSync(
                 org.json.JSONObject().put("action", "msg").put("code", Prefs.code(app))
                     .put("by", Prefs.name(app).ifEmpty { "직원" }.take(12)).put("text", text.take(120))
+                    .put("lang", lang).put("ko", ko.take(160))
                     .put("cid", Prefs.token(app))
             )
             handler.post {
@@ -615,7 +699,7 @@ class CallService : Service() {
                 if (r != null && r.optBoolean("ok", false)) {
                     tone(ToneGenerator.TONE_PROP_ACK, 300)   // 보냈다는 짧은 소리 (내용은 다시 읽지 않음)
                 } else {
-                    speak("전송 실패")
+                    speak(Tr.s(Prefs.lang(this), "sendFail"))
                 }
             }
         }
@@ -711,13 +795,16 @@ class CallService : Service() {
 
     // ---------------------------------------------------------------- 음성
 
+    private var ttsLang = "ko"
+
     private fun initTts() {
         tts = TextToSpeech(applicationContext) { status ->
             handler.post {
                 val t = tts
                 if (status == TextToSpeech.SUCCESS && t != null) {
-                    val r = t.setLanguage(Locale.KOREAN)
-                    pickVoice(t)
+                    ttsLang = Prefs.lang(this@CallService)
+                    val r = t.setLanguage(Tr.locale(ttsLang))
+                    pickVoice(t, ttsLang)
                     t.setSpeechRate(0.85f)   // 기본 속도의 0.85배
                     t.setPitch(1.0f)
                     Status.ttsOk = !(r == TextToSpeech.LANG_MISSING_DATA ||
@@ -745,11 +832,11 @@ class CallService : Service() {
     }
 
     // 폰에 있는 한국어 목소리 중 가장 자연스러운(품질 높은) 것을 고름. 같은 품질이면 인터넷이 필요 없는 것
-    private fun pickVoice(t: TextToSpeech) {
+    private fun pickVoice(t: TextToSpeech, lang: String) {
         try {
             val best = t.voices
                 ?.filter {
-                    it.locale.language == "ko" &&
+                    it.locale.language == lang &&
                         !it.features.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)
                 }
                 ?.maxWithOrNull(compareBy({ it.quality }, { if (it.isNetworkConnectionRequired) 0 else 1 }))
@@ -758,7 +845,7 @@ class CallService : Service() {
         }
     }
 
-    private fun speak(text: String) {
+    private fun speak(text: String, lang: String = Prefs.lang(this)) {
         if (listening) return
         val t = tts
         if (t == null || !ttsReady) {
@@ -770,6 +857,14 @@ class CallService : Service() {
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
             .build()
         t.setAudioAttributes(attrs)
+        if (lang != ttsLang && speaking == 0) {
+            ttsLang = lang
+            try {
+                t.setLanguage(Tr.locale(lang))
+                pickVoice(t, lang)
+            } catch (e: Exception) {
+            }
+        }
         if (speaking == 0) {
             // 음악을 듣던 중이면 잠깐 소리를 줄이고 음성을 들려줌
             val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager

@@ -54,6 +54,10 @@ class MainActivity : Activity() {
 
     private fun dp(v: Int) = (v * dpv).toInt()
 
+    private lateinit var langBtn: Button
+    private lateinit var trNote: TextView
+    private fun langLabel() = "내 언어 / Language: " + Tr.label(Prefs.lang(this))
+
     private fun earLabel() = if (Prefs.earBtn(this)) "이어폰 버튼: 켜짐" else "이어폰 버튼: 꺼짐"
 
     // 이어폰 버튼(응답·말하기)을 쓰려면 앱 화면에서 서비스를 켜 둬야 함
@@ -192,6 +196,35 @@ class MainActivity : Activity() {
                 startLocal(CallService.ACTION_VOICE)
             }
         })
+
+        langBtn = button(langLabel(), Color.parseColor("#2e2e36"), TXT) {}
+        langBtn.setOnClickListener {
+            val i = (Tr.LANGS.indexOf(Prefs.lang(this)) + 1) % Tr.LANGS.size
+            val l = Tr.LANGS[i]
+            Prefs.setLang(this, l)
+            langBtn.text = langLabel()
+            if (l == "ko") {
+                trNote.text = ""
+            } else {
+                trNote.text = "번역 준비 중… 와이파이에서 하세요 (약 30MB)"
+                Tr.download(l) { ok ->
+                    trNote.text = if (ok) "✔ 번역 준비 완료 (인터넷 없이도 번역됩니다)"
+                    else "⚠ 번역 준비 실패. 와이파이 연결 후 언어를 다시 선택하세요. 번역이 안 되면 한국어 원문으로 전달됩니다."
+                }
+                Toast.makeText(this, "음성(TTS)·음성 인식에서 해당 언어가 설치돼 있어야 합니다", Toast.LENGTH_LONG).show()
+            }
+            if (Prefs.enabled(this)) {
+                stopService(Intent(this, CallService::class.java))
+                if (Prefs.earBtn(this) && CallService.micGranted(this)) startLocal()
+            }
+        }
+        root.addView(langBtn)
+        trNote = TextView(this).apply {
+            textSize = 12f
+            setTextColor(SUB)
+            setPadding(dp(4), dp(4), 0, dp(4))
+        }
+        root.addView(trNote)
 
         root.addView(button("목소리 바꾸기", Color.parseColor("#2e2e36"), TXT) {
             Toast.makeText(this, "엔진은 Google, 언어는 한국어로 두고 마음에 드는 목소리를 고르세요", Toast.LENGTH_LONG).show()
@@ -348,7 +381,7 @@ class MainActivity : Activity() {
         val sb = StringBuilder()
         sb.append("상태: ").append(if (on) Status.text else "중지됨")
         if (on && !Status.ttsOk) {
-            sb.append("\n⚠ 한국어 음성이 없습니다. 폰 설정 > 텍스트 음성 변환에서 한국어를 설치하세요.")
+            sb.append("\n⚠ 선택한 언어의 음성이 없습니다. 폰 설정 > 텍스트 음성 변환에서 해당 언어를 설치하세요.")
         }
         if (on && Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
