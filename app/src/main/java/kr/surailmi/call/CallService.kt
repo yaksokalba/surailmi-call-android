@@ -177,6 +177,7 @@ class CallService : Service() {
 
     override fun onDestroy() {
         micFg = false
+        stopIdleLoop()
         try {
             endVoice()
         } catch (e: Exception) {
@@ -479,11 +480,58 @@ class CallService : Service() {
                     PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
                         PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_SKIP_TO_NEXT
                 )
-                .setState(PlaybackState.STATE_PAUSED, 0, 0f)
+                .setState(PlaybackState.STATE_PLAYING, 0, 1f)
                 .build()
         )
         s.isActive = true
         if (first) playSilence()
+        startIdleLoop()   // 대기 중에도 "재생 중"으로 있어야 이어폰 버튼이 계속 이 앱으로 옴
+    }
+
+    private var idleTrack: AudioTrack? = null
+
+    private fun startIdleLoop() {
+        if (idleTrack != null || listening) return
+        try {
+            val rate = 16000
+            val n = rate / 2
+            val at = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(rate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(n * 2)
+                .setTransferMode(AudioTrack.MODE_STATIC)
+                .build()
+            at.write(ShortArray(n), 0, n)
+            at.setLoopPoints(0, n, -1)
+            at.play()
+            idleTrack = at
+        } catch (e: Exception) {
+            idleTrack = null
+        }
+    }
+
+    private fun stopIdleLoop() {
+        val at = idleTrack ?: return
+        idleTrack = null
+        try {
+            at.stop()
+        } catch (e: Exception) {
+        }
+        try {
+            at.release()
+        } catch (e: Exception) {
+        }
     }
 
     private fun makeSession(): MediaSession {
@@ -603,6 +651,7 @@ class CallService : Service() {
         pendingSpeak.clear()
         while (speaking > 0) speechDone()
         listening = true
+        stopIdleLoop()   // 말하는 동안은 무음 재생을 멈춤 (음성 인식에 방해되지 않게)
         try {
             wake?.acquire(40000L)
         } catch (e: Exception) {
@@ -674,6 +723,7 @@ class CallService : Service() {
         }
         rec = null
         scoOff()
+        if (micFg && Prefs.earBtn(this)) idleSession()
         handler.removeCallbacks(stopRun)
         handler.postDelayed(stopRun, IDLE_MS)
     }
