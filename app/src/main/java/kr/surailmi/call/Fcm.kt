@@ -113,6 +113,12 @@ class HeyBellFcm : FirebaseMessagingService() {
         if (!Prefs.enabled(this) || Prefs.code(this).isEmpty()) return
         val d = m.data
         val type = d["type"] ?: return
+        if (type == "kick") {   // 사장님이 카운터에서 내보냄: 알림을 끊고 중지 상태로
+            Prefs.setEnabled(this, false)
+            Status.text = "중지됨 (사장님이 내보냈습니다)"
+            stopService(Intent(this, CallService::class.java))
+            return
+        }
         val i = Intent(this, CallService::class.java)
             .putExtra("id", d["id"] ?: return)
             .putExtra("table", (d["table"] ?: "0").toIntOrNull() ?: 0)
