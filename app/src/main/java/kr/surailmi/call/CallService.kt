@@ -177,6 +177,7 @@ class CallService : Service() {
 
     override fun onDestroy() {
         micFg = false
+        unwatchSessions()
         handler.removeCallbacks(idleRefresh)
         stopIdleLoop()
         try {
@@ -487,7 +488,8 @@ class CallService : Service() {
         s.isActive = true
         if (first) playSilence()
         handler.removeCallbacks(idleRefresh)
-        handler.postDelayed(idleRefresh, 15000)
+        handler.postDelayed(idleRefresh, 10000)
+        watchSessions()
         startIdleLoop()   // 대기 중에도 "재생 중"으로 있어야 이어폰 버튼이 계속 이 앱으로 옴
     }
 
@@ -497,23 +499,66 @@ class CallService : Service() {
     private val idleRefresh = object : Runnable {
         override fun run() {
             if (!(micFg && Prefs.earBtn(this@CallService))) return
-            if (!listening && armId == null && speaking == 0) {
-                try {
-                    val s = session
-                    if (s != null) {
-                        val acts = PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
-                            PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_SKIP_TO_NEXT
-                        s.setPlaybackState(PlaybackState.Builder().setActions(acts)
-                            .setState(PlaybackState.STATE_PAUSED, 0, 0f).build())
-                        s.setPlaybackState(PlaybackState.Builder().setActions(acts)
-                            .setState(PlaybackState.STATE_PLAYING, 0, 1f).build())
-                        s.isActive = true
-                    }
-                    playSilence()
-                } catch (e: Exception) {
+            reassert()
+            handler.postDelayed(this, 10000)
+        }
+    }
+
+    private var lastReassert = 0L
+
+    // 이어폰 버튼 우선권을 다시 가져옴 (대기 중에만)
+    private fun reassert() {
+        if (listening || armId != null || speaking > 0) return
+        if (!(micFg && Prefs.earBtn(this))) return
+        lastReassert = System.currentTimeMillis()
+        try {
+            val s = session
+            if (s != null) {
+                val acts = PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
+                    PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_SKIP_TO_NEXT
+                s.setPlaybackState(PlaybackState.Builder().setActions(acts)
+                    .setState(PlaybackState.STATE_PAUSED, 0, 0f).build())
+                s.setPlaybackState(PlaybackState.Builder().setActions(acts)
+                    .setState(PlaybackState.STATE_PLAYING, 0, 1f).build())
+                s.isActive = true
+            }
+            playSilence()
+        } catch (e: Exception) {
+        }
+    }
+
+    // 알림 접근 권한이 있으면: 다른 앱이 미디어 1순위를 가져가는 순간 바로 되찾음
+    private var sessionsListener: android.media.session.MediaSessionManager.OnActiveSessionsChangedListener? = null
+
+    private fun watchSessions() {
+        if (sessionsListener != null) return
+        try {
+            val msm = getSystemService(Context.MEDIA_SESSION_SERVICE) as android.media.session.MediaSessionManager
+            val comp = android.content.ComponentName(this, HeyBellListener::class.java)
+            val l = android.media.session.MediaSessionManager.OnActiveSessionsChangedListener { list ->
+                val mine = session?.sessionToken
+                val top = list?.firstOrNull()?.sessionToken
+                if (mine != null && top != null && top != mine &&
+                    System.currentTimeMillis() - lastReassert > 1500
+                ) {
+                    handler.postDelayed({ reassert() }, 300)
                 }
             }
-            handler.postDelayed(this, 15000)
+            msm.addOnActiveSessionsChangedListener(l, comp, handler)
+            sessionsListener = l
+        } catch (e: SecurityException) {
+            // 알림 접근 권한이 없음: 10초마다 다시 가져오기만 동작함
+        } catch (e: Exception) {
+        }
+    }
+
+    private fun unwatchSessions() {
+        val l = sessionsListener ?: return
+        sessionsListener = null
+        try {
+            (getSystemService(Context.MEDIA_SESSION_SERVICE) as android.media.session.MediaSessionManager)
+                .removeOnActiveSessionsChangedListener(l)
+        } catch (e: Exception) {
         }
     }
 
@@ -762,7 +807,11 @@ class CallService : Service() {
         }
         rec = null
         scoOff()
-        if (micFg && Prefs.earBtn(this)) idleSession()
+        if (micFg && Prefs.earBtn(this)) {
+            idleSession()
+            handler.postDelayed({ reassert() }, 1500)   // 이어폰이 통화 모드에서 돌아온 뒤 다시 한 번
+            handler.postDelayed({ reassert() }, 4000)
+        }
         handler.removeCallbacks(stopRun)
         handler.postDelayed(stopRun, IDLE_MS)
     }

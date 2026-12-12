@@ -56,6 +56,10 @@ class MainActivity : Activity() {
     private fun dp(v: Int) = (v * dpv).toInt()
 
     private lateinit var langBtn: Button
+    private lateinit var accBtn: Button
+    private fun notifAccess(): Boolean =
+        (Settings.Secure.getString(contentResolver, "enabled_notification_listeners") ?: "").contains(packageName)
+    private fun accLabel() = if (notifAccess()) "이어폰 안정화: 켜짐 ✔" else "이어폰 안정화 (알림 접근 허용)"
     private lateinit var trNote: TextView
     private fun langLabel() = "내 언어 / Language: " + Tr.label(Prefs.lang(this))
 
@@ -256,6 +260,20 @@ class MainActivity : Activity() {
 
         root.addView(button("배터리 제한 해제 (꼭 해주세요)", Color.parseColor("#2e2e36"), TXT) { askBattery() })
 
+        accBtn = button(accLabel(), Color.parseColor("#2e2e36"), TXT) {}
+        accBtn.setOnClickListener {
+            if (notifAccess()) {
+                Toast.makeText(this, "이미 허용되어 있습니다", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "목록에서 Hey Bell을 켜 주세요 (알림 내용은 읽지 않습니다)", Toast.LENGTH_LONG).show()
+                try {
+                    startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                } catch (e: Exception) {
+                }
+            }
+        }
+        root.addView(accBtn)
+
         root.addView(TextView(this).apply {
             text = "받은 호출"
             textSize = 16f
@@ -383,6 +401,7 @@ class MainActivity : Activity() {
     }
 
     private fun refresh() {
+        accBtn.text = accLabel()
         val on = Prefs.enabled(this)
         toggle.text = if (on) "중지" else "시작"
         val sb = StringBuilder()
