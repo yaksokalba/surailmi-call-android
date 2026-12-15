@@ -187,6 +187,10 @@ class MainActivity : Activity() {
         }
         root.addView(toggle)
 
+        root.addView(button("콜센터 문자함", Color.parseColor("#2e2e36"), TXT) {
+            startActivity(Intent(this, CcActivity::class.java))
+        })
+
         root.addView(button("소리 테스트", Color.parseColor("#2e2e36"), TXT) {
             if (Prefs.enabled(this)) {
                 ContextCompat.startForegroundService(

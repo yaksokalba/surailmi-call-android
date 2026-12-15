@@ -1,4 +1,4 @@
-package kr.callcenter.staff
+package kr.surailmi.call
 
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -19,11 +19,11 @@ import android.os.VibratorManager
 import androidx.core.app.NotificationCompat
 
 /** 투숙객 요청: 직원 중 한 명이라도 '확인'을 누를 때까지 진동과 소리를 반복. 10분이 지나면 안전을 위해 멈춤 */
-class AlarmService : Service() {
+class CcAlarmService : Service() {
     companion object {
-        const val START = "kr.callcenter.staff.START"
-        const val STOP = "kr.callcenter.staff.STOP"
-        private const val FG_ID = 1
+        const val START = "kr.surailmi.call.CC_START"
+        const val STOP = "kr.surailmi.call.CC_STOP"
+        private const val FG_ID = 77
         private const val MAX_MS = 10 * 60 * 1000L
     }
 
@@ -36,7 +36,7 @@ class AlarmService : Service() {
     override fun onBind(i: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        Notes.channels(this)
+        CcNotes.channels(this)
         val id = intent?.getStringExtra("id") ?: ""
         when (intent?.action) {
             START -> {
@@ -54,7 +54,7 @@ class AlarmService : Service() {
             }
             else -> if (pending.isEmpty()) finish()
         }
-        Notes.changed++
+        CcNotes.changed++
         return START_NOT_STICKY
     }
 
@@ -62,10 +62,10 @@ class AlarmService : Service() {
         val (id, text) = pending.entries.last().let { it.key to it.value }
         val more = if (pending.size > 1) " 외 ${pending.size - 1}건" else ""
         val ack = PendingIntent.getBroadcast(
-            this, Notes.nid(id), Intent(this, AckReceiver::class.java).putExtra("id", id),
+            this, CcNotes.nid(id), Intent(this, CcAckReceiver::class.java).putExtra("id", id),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val n = NotificationCompat.Builder(this, Notes.CH_REQ)
+        val n = NotificationCompat.Builder(this, CcNotes.CH_REQ)
             .setSmallIcon(R.drawable.ic_stat)
             .setContentTitle("투숙객 요청$more")
             .setContentText(text)
@@ -73,8 +73,8 @@ class AlarmService : Service() {
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_ALARM)
             .setOngoing(true)
-            .setContentIntent(Notes.open(this))
-            .setFullScreenIntent(Notes.open(this), true)
+            .setContentIntent(CcNotes.open(this))
+            .setFullScreenIntent(CcNotes.open(this), true)
             .addAction(0, "확인", ack)
             .build()
         if (Build.VERSION.SDK_INT >= 34) startForeground(FG_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
@@ -85,7 +85,7 @@ class AlarmService : Service() {
         if (player != null) return
         try {
             wake = getSystemService(PowerManager::class.java)
-                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "callcenter:alarm").apply { acquire(MAX_MS) }
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "heybell:ccalarm").apply { acquire(MAX_MS) }
         } catch (e: Exception) {}
         vibrator()?.let { v ->
             try { v.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 800, 500), 0)) } catch (e: Exception) {}
@@ -96,7 +96,7 @@ class AlarmService : Service() {
             player = MediaPlayer().apply {
                 setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build())
-                setDataSource(this@AlarmService, uri)
+                setDataSource(this@CcAlarmService, uri)
                 isLooping = true
                 prepare()
                 start()
@@ -120,16 +120,16 @@ class AlarmService : Service() {
     /** 확인된 요청은 조용한 알림으로 남겨 둠 (누가 확인했는지 표시) */
     private fun done(id: String, text: String, by: String) {
         if (text.isEmpty()) return
-        val n = NotificationCompat.Builder(this, Notes.CH_INFO)
+        val n = NotificationCompat.Builder(this, CcNotes.CH_INFO)
             .setSmallIcon(R.drawable.ic_stat)
             .setContentTitle(if (by.isNotEmpty()) "$by 님 확인" else "확인됨")
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setSilent(true)
             .setAutoCancel(true)
-            .setContentIntent(Notes.open(this))
+            .setContentIntent(CcNotes.open(this))
             .build()
-        try { getSystemService(NotificationManager::class.java).notify(Notes.nid(id), n) } catch (e: SecurityException) {}
+        try { getSystemService(NotificationManager::class.java).notify(CcNotes.nid(id), n) } catch (e: SecurityException) {}
     }
 
     private fun finish() {

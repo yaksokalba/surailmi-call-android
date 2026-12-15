@@ -119,6 +119,25 @@ class HeyBellFcm : FirebaseMessagingService() {
             stopService(Intent(this, CallService::class.java))
             return
         }
+        // 콜센터(AI 전화) 문자: 투숙객 요청은 확인할 때까지 울림, 나머지는 한 번
+        val ccId = d["id"] ?: ""
+        when (type) {
+            "cc_req" -> {
+                try {
+                    ContextCompat.startForegroundService(this, Intent(this, CcAlarmService::class.java)
+                        .setAction(CcAlarmService.START).putExtra("id", ccId).putExtra("text", d["text"] ?: ""))
+                } catch (e: Exception) { CcNotes.info(this, ccId, d["text"] ?: "") }
+                CcNotes.changed++; return
+            }
+            "cc_info" -> { CcNotes.info(this, ccId, d["text"] ?: ""); CcNotes.changed++; return }
+            "cc_ack" -> {
+                try {
+                    startService(Intent(this, CcAlarmService::class.java).setAction(CcAlarmService.STOP)
+                        .putExtra("id", ccId).putExtra("by", d["by"] ?: ""))
+                } catch (e: Exception) {}
+                CcNotes.changed++; return
+            }
+        }
         val i = Intent(this, CallService::class.java)
             .putExtra("id", d["id"] ?: return)
             .putExtra("table", (d["table"] ?: "0").toIntOrNull() ?: 0)
