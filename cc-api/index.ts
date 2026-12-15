@@ -1,0 +1,575 @@
+// 콜센터(AI 전화 응대) 1단계 연습장 서버
+// - 헤이콜 프로젝트 안에서 cc_ 표만 사용. 기존 헤이콜 표는 읽기(shops, fcm_tokens)만 함
+// - Gemini 키는 서버 비밀값(GEMINI_API_KEY)에만 있고, 브라우저에는 한 번 쓰는 짧은 토큰만 줌
+import { createClient } from "npm:@supabase/supabase-js@2";
+
+const MODEL = Deno.env.get("CC_MODEL") ?? "gemini-3.8-live";
+const WON_PER_MIN = 20;          // 비용 추정(원/분). 실제 청구서로 나중에 보정
+const HOLD_MIN = 30;             // 결제 전 방 잡아두는 시간(분)
+const CALLS_PER_HOUR = 60;       // 가게당 시간당 통화 시작 한도(남용 방지)
+
+const cors = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "content-type, authorization, apikey, x-client-info",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+};
+const json = (o: unknown, s = 200) =>
+  new Response(JSON.stringify(o), { status: s, headers: { ...cors, "Content-Type": "application/json" } });
+const enc = new TextEncoder();
+
+// ---------------------------------------------------------------- 유틸
+function b64(u: Uint8Array): string { let s = ""; u.forEach((x) => (s += String.fromCharCode(x))); return btoa(s); }
+function unb64(s: string): Uint8Array { return Uint8Array.from(atob(s), (c) => c.charCodeAt(0)); }
+function safeEq(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let r = 0; for (let i = 0; i < a.length; i++) r |= a.charCodeAt(i) ^ b.charCodeAt(i); return r === 0;
+}
+async function sha256hex(s: string): Promise<string> {
+  const d = await crypto.subtle.digest("SHA-256", enc.encode(s));
+  return Array.from(new Uint8Array(d)).map((x) => x.toString(16).padStart(2, "0")).join("");
+}
+async function verifyPw(pw: string, stored: string): Promise<boolean> {
+  const p = stored.split("$");
+  if (p.length !== 4 || p[0] !== "pbkdf2") return false;
+  const iter = parseInt(p[1], 10); if (!(iter > 0)) return false;
+  const key = await crypto.subtle.importKey("raw", enc.encode(pw), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: unb64(p[2]), iterations: iter }, key, 256);
+  return safeEq(b64(new Uint8Array(bits)), p[3]);
+}
+const str = (x: unknown, n: number) => (typeof x === "string" ? x.replace(/\s+/g, " ").trim().slice(0, n) : "");
+const int = (x: unknown, lo: number, hi: number, d: number) => {
+  const n = typeof x === "number" ? Math.round(x) : parseInt(String(x ?? ""), 10);
+  return Number.isFinite(n) && n >= lo && n <= hi ? n : d;
+};
+function kstToday(): string {
+  return new Date(Date.now() + 9 * 3600_000).toISOString().slice(0, 10);
+}
+function isDate(s: string): boolean { return /^\d{4}-\d{2}-\d{2}$/.test(s) && !isNaN(Date.parse(s + "T00:00:00Z")); }
+function addDays(d: string, n: number): string {
+  return new Date(Date.parse(d + "T00:00:00Z") + n * 86400_000).toISOString().slice(0, 10);
+}
+const won = (n: number) => n.toLocaleString("ko-KR") + "원";
+
+// ---------------------------------------------------------------- 관리자 확인 (헤이콜과 같은 비밀번호, 5회 틀리면 15분 잠금)
+async function checkAdmin(sb: any, shop: any, pw: unknown): Promise<"ok" | "bad" | "locked"> {
+  if (shop.admin_locked_until && new Date(shop.admin_locked_until) > new Date()) return "locked";
+  let ok = false;
+  if (typeof pw === "string" && pw && pw.length <= 200) {
+    if (shop.admin_hash) ok = await verifyPw(pw, shop.admin_hash);
+    else if (shop.admin_code) ok = safeEq(pw, shop.admin_code);
+  }
+  if (ok) {
+    if (shop.admin_fails) await sb.from("shops").update({ admin_fails: 0 }).eq("code", shop.code);
+    return "ok";
+  }
+  const fails = (shop.admin_fails ?? 0) + 1;
+  await sb.from("shops").update(fails >= 5
+    ? { admin_fails: 0, admin_locked_until: new Date(Date.now() + 15 * 60000).toISOString() }
+    : { admin_fails: fails }).eq("code", shop.code);
+  return "bad";
+}
+
+// ---------------------------------------------------------------- 헤이콜 알림 (기존 헤이콜 방식 그대로)
+async function broadcast(code: string, event: string, payload: Record<string, unknown>) {
+  try {
+    const k = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
+    const r = await fetch(`${Deno.env.get("SUPABASE_URL")}/realtime/v1/api/broadcast`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", apikey: k, Authorization: `Bearer ${k}` },
+      body: JSON.stringify({ messages: [{ topic: `call:${code}`, event, payload, private: false }] }),
+    });
+    await r.text();
+  } catch (e) { console.error("broadcast_failed", String(e).slice(0, 200)); }
+}
+function b64url(u: Uint8Array | string): string {
+  const bytes = typeof u === "string" ? enc.encode(u) : u;
+  return b64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+let fcmCache: { token: string; exp: number } | null = null;
+function fcmAccount(): any | null {
+  try { const o = JSON.parse(Deno.env.get("FCM_SERVICE_ACCOUNT") ?? ""); return o.client_email && o.private_key && o.project_id ? o : null; }
+  catch { return null; }
+}
+async function fcmAccessToken(sa: any): Promise<string> {
+  const now = Math.floor(Date.now() / 1000);
+  if (fcmCache && fcmCache.exp - 60 > now) return fcmCache.token;
+  const head = b64url(JSON.stringify({ alg: "RS256", typ: "JWT" }));
+  const claim = b64url(JSON.stringify({
+    iss: sa.client_email, scope: "https://www.googleapis.com/auth/firebase.messaging",
+    aud: "https://oauth2.googleapis.com/token", iat: now, exp: now + 3600,
+  }));
+  const pem = String(sa.private_key).replace(/-----BEGIN PRIVATE KEY-----|-----END PRIVATE KEY-----|\s/g, "");
+  const key = await crypto.subtle.importKey("pkcs8", unb64(pem), { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["sign"]);
+  const sig = new Uint8Array(await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, enc.encode(`${head}.${claim}`)));
+  const r = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: `grant_type=${encodeURIComponent("urn:ietf:params:oauth:grant-type:jwt-bearer")}&assertion=${head}.${claim}.${b64url(sig)}`,
+  });
+  const j = await r.json();
+  if (!j.access_token) throw new Error("fcm_auth");
+  fcmCache = { token: j.access_token, exp: now + (j.expires_in ?? 3600) };
+  return j.access_token;
+}
+// 폰 이름별 역할 (카운터에서 정함). 정해지지 않은 폰은 투숙객폰으로 취급
+async function roleMap(sb: any, code: string): Promise<Record<string, string>> {
+  const { data } = await sb.from("cc_roles").select("name,role").eq("shop_code", code);
+  const m: Record<string, string> = {};
+  for (const r of data ?? []) m[r.name] = r.role;
+  return m;
+}
+async function pushStaff(sb: any, code: string, data: Record<string, string>, ttl = "90s",
+  only?: (role: string) => boolean): Promise<number> {
+  const sa = fcmAccount();
+  const { data: ft } = await sb.from("fcm_tokens").select("token,name").eq("shop_code", code);
+  const roles = only ? await roleMap(sb, code) : {};
+  const toks = (ft ?? []).filter((r: any) => !only || only(roles[r.name] ?? "guest")).map((r: any) => r.token as string);
+  if (!sa || !toks.length) return 0;
+  let sent = 0;
+  try {
+    const at = await fcmAccessToken(sa);
+    await Promise.all(toks.map(async (t: string) => {
+      const r = await fetch(`https://fcm.googleapis.com/v1/projects/${sa.project_id}/messages:send`, {
+        method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${at}` },
+        body: JSON.stringify({ message: { token: t, android: { priority: "HIGH", ttl }, data } }),
+      });
+      if (r.ok) sent++;
+      await r.text();
+    }));
+  } catch (e) { console.error("fcm_failed", String(e).slice(0, 200)); }
+  return sent;
+}
+// 직원 폰으로 보내는 문자. req(투숙객 요청) = 예약폰·투숙객폰 모두 확인할 때까지 울림, info(예약 성사·문의) = 예약폰만 한 번
+async function ccSend(sb: any, code: string, kind: "req" | "info", text: string): Promise<number> {
+  const id = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
+  await sb.from("cc_msgs").insert({ id, shop_code: code, kind, text });
+  await broadcast(code, "cc", { id, kind });   // 카운터는 이 신호를 받으면 비밀번호로 목록을 새로 불러옴 (내용은 싣지 않음)
+  return await pushStaff(sb, code, { type: kind === "req" ? "cc_req" : "cc_info", id, text, ts: String(Date.now()) },
+    kind === "req" ? "600s" : "3600s", kind === "req" ? () => true : (r) => r === "reserve");
+}
+async function notifyOnce(sb: any, code: string, text: string): Promise<number> {
+  return await ccSend(sb, code, "info", text);
+}
+async function notifyGuestRequest(sb: any, _shop: any, _room: string, text: string): Promise<number> {
+  return await ccSend(sb, _shop.code, "req", `[투숙객 요청] ${text}`);
+}
+
+// ---------------------------------------------------------------- 가짜 PMS (나중에 실제 PMS 연결로 교체할 자리)
+async function cleanupHolds(sb: any, code: string) {
+  const { data } = await sb.from("cc_bookings").select("id")
+    .eq("shop_code", code).eq("status", "hold").lt("hold_until", new Date().toISOString());
+  const ids = (data ?? []).map((r: any) => r.id);
+  if (ids.length) {
+    await sb.from("cc_nights").delete().in("booking_id", ids);
+    await sb.from("cc_bookings").update({ status: "canceled" }).in("id", ids);
+  }
+}
+function priceOf(room: any, nights: number, guests: number): number {
+  const extra = Math.max(0, guests - room.cap_std) * room.extra_person;
+  return (room.price + extra) * nights;
+}
+async function pmsAvailability(sb: any, code: string, checkin: string, nights: number, guests: number) {
+  await cleanupHolds(sb, code);
+  const last = addDays(checkin, nights - 1);
+  const { data: rooms } = await sb.from("cc_rooms").select("id,name,label,cap_std,cap_max,price,extra_person")
+    .eq("shop_code", code).eq("active", true).gte("cap_max", guests).order("id");
+  const ids = (rooms ?? []).map((r: any) => r.id);
+  if (!ids.length) return [];
+  const { data: busy } = await sb.from("cc_nights").select("room_id").in("room_id", ids).gte("night", checkin).lte("night", last);
+  const taken = new Set((busy ?? []).map((r: any) => r.room_id));
+  return (rooms ?? []).filter((r: any) => !taken.has(r.id)).slice(0, 12).map((r: any) => ({
+    room_id: r.id, name: r.name, capacity: `기준 ${r.cap_std}명 / 최대 ${r.cap_max}명`,
+    price_known: r.price > 0,
+    total_price: r.price > 0 ? priceOf(r, nights, guests) : null,
+    total_text: r.price > 0 ? won(priceOf(r, nights, guests)) : "가격 미등록(사장님 확인 후 안내)",
+  }));
+}
+async function pmsHold(sb: any, code: string, a: any, lang: string) {
+  const { data: room } = await sb.from("cc_rooms").select("id,name,label,cap_std,cap_max,price,extra_person,active")
+    .eq("id", a.room_id).eq("shop_code", code).maybeSingle();
+  if (!room || !room.active) return { ok: false, reason: "no_room" };
+  if (a.guests > room.cap_max) return { ok: false, reason: "too_many_guests", max: room.cap_max };
+  await cleanupHolds(sb, code);
+  const total = room.price > 0 ? priceOf(room, a.nights, a.guests) : 0;
+  const { data: bk, error } = await sb.from("cc_bookings").insert({
+    shop_code: code, room_id: room.id, checkin: a.checkin, nights: a.nights, guests: a.guests,
+    guest_name: a.guest_name || null, phone: a.phone || null, lang, total, status: "hold",
+    hold_until: new Date(Date.now() + HOLD_MIN * 60000).toISOString(),
+  }).select("id").single();
+  if (error) return { ok: false, reason: "db" };
+  const rows = Array.from({ length: a.nights }, (_, i) => ({ room_id: room.id, night: addDays(a.checkin, i), booking_id: bk.id }));
+  const { error: ne } = await sb.from("cc_nights").insert(rows);
+  if (ne) {   // 같은 방·같은 날을 누가 먼저 잡음 (동시 통화 겹침 방지)
+    await sb.from("cc_bookings").delete().eq("id", bk.id);
+    return { ok: false, reason: "just_taken" };
+  }
+  return { ok: true, booking_id: bk.id, room: room.name, total, total_text: total ? won(total) : "가격 미등록", hold_minutes: HOLD_MIN };
+}
+
+// ---------------------------------------------------------------- PMS 연결 자리 (어댑터)
+// 가게마다 cc_settings.pms 값으로 어떤 PMS를 쓸지 정함. fake = 연습장 예약 표, jeongon = 정온PMS(API 받으면 채움)
+// 어댑터가 하는 일: availability(빈 방 조회) / hold(방 잡기, 결제 전)
+// 정온 API 문서를 받으면 아래 jeongon 안의 두 함수만 채우면 되고, 전화 응대·알림·결제 흐름은 그대로 둠
+type PmsAdapter = {
+  availability: (sb: any, code: string, checkin: string, nights: number, guests: number) => Promise<any>;
+  hold: (sb: any, code: string, a: any, lang: string) => Promise<any>;
+};
+const NOT_READY = { ok: false, reason: "pms_not_connected",
+  note: "예약 시스템이 아직 연결되지 않음. 빈 방 확인·예약을 약속하지 말고, 원하는 날짜·인원·연락처만 받아 사장님께 전달한다고 안내한 뒤 report_call(callback)로 남길 것." };
+const PMS_ADAPTERS: Record<string, PmsAdapter> = {
+  fake: {
+    availability: async (sb, code, checkin, nights, guests) => ({ ok: true, checkin, checkout: addDays(checkin, nights), nights, guests,
+      available: await pmsAvailability(sb, code, checkin, nights, guests) }),
+    hold: pmsHold,
+  },
+  jeongon: {
+    // TODO(정온 API 연결): 인증 정보는 Supabase 비밀값(PMS_JEONGON_*)에서 읽고, 빈 방 조회·예약 생성(결제 대기)을 호출
+    availability: async () => NOT_READY,
+    hold: async () => NOT_READY,
+  },
+};
+async function getPms(sb: any, code: string): Promise<PmsAdapter> {
+  const { data } = await sb.from("cc_settings").select("pms").eq("shop_code", code).maybeSingle();
+  return PMS_ADAPTERS[data?.pms ?? "fake"] ?? PMS_ADAPTERS.fake;
+}
+
+// ---------------------------------------------------------------- 결제 안내문 (계좌이체)
+function kstClock(iso: string): string {
+  const d = new Date(Date.parse(iso) + 9 * 3600_000);
+  return `${d.getUTCHours()}:${String(d.getUTCMinutes()).padStart(2, "0")}`;
+}
+function payText(shopName: string, st: any, bk: any): { kr: string; en: string } {
+  const room = bk.cc_rooms?.name ?? "", until = bk.hold_until ? kstClock(bk.hold_until) : "";
+  const acct = `${st.pay_bank} ${st.pay_account} (${st.pay_holder})`;
+  const note = st.pay_note ? `\n${st.pay_note}` : "";
+  return {
+    kr: `[${shopName}] ${bk.guest_name ? bk.guest_name + "님 " : ""}예약 결제 안내\n${room} / ${bk.checkin} / ${bk.nights}박 / ${bk.guests}명\n결제 금액: ${bk.total ? won(bk.total) : "확인 후 안내"}\n입금 계좌: ${acct}\n${until ? until + "까지 " : ""}입금해 주시면 확인 후 예약이 확정됩니다.${note}`,
+    en: `[${shopName}] Payment info\n${room} / check-in ${bk.checkin} / ${bk.nights} night(s) / ${bk.guests} guest(s)\nAmount: ${bk.total ? bk.total.toLocaleString("en-US") + " KRW" : "to be confirmed"}\nBank transfer to: ${acct}\n${until ? "Please pay by " + until + " (KST). " : ""}Your booking is confirmed once the deposit is verified.`,
+  };
+}
+
+// ---------------------------------------------------------------- 문자 발송기 (나중에 문자 발송 업체로 교체할 자리)
+// 지금: phone = 예약폰의 헤이콜 앱이 폰의 문자 기능으로 보냄 (무료). 상용화: 업체 API 방식을 SMS_SENDERS에 추가하고 cc_settings.sms 값만 바꾸면 됨
+async function smsViaPhone(sb: any, code: string, bookingId: string, to: string, text: string): Promise<{ ok: boolean; id: string; reason?: string }> {
+  const id = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
+  await sb.from("cc_sms").insert({ id, shop_code: code, booking_id: bookingId, to_phone: to, text });
+  // 전화번호·문구는 푸시에 싣지 않고, 폰이 인증 후 가져가게 함
+  const n = await pushStaff(sb, code, { type: "cc_sms", id }, "300s", (r) => r === "reserve");
+  if (!n) {
+    await sb.from("cc_sms").update({ status: "failed", error: "no_reserve_phone", done_at: new Date().toISOString() }).eq("id", id);
+    return { ok: false, id, reason: "no_reserve_phone" };
+  }
+  return { ok: true, id };
+}
+const SMS_SENDERS: Record<string, (sb: any, code: string, bookingId: string, to: string, text: string) => Promise<{ ok: boolean; id: string; reason?: string }>> = {
+  phone: smsViaPhone,
+  // TODO(상용화): solapi: async (...) => { ... 업체 API 호출 ... }
+};
+async function getSmsSender(sb: any, code: string) {
+  const { data } = await sb.from("cc_settings").select("sms").eq("shop_code", code).maybeSingle();
+  return SMS_SENDERS[data?.sms ?? "phone"] ?? SMS_SENDERS.phone;
+}
+
+// ---------------------------------------------------------------- 진입점
+Deno.serve(async (req: Request) => {
+  if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
+  if (req.method !== "POST") return json({ error: "method" }, 405);
+  let body: any;
+  try { body = await req.json(); } catch { return json({ error: "bad json" }, 400); }
+  const action = str(body.action, 20);
+  const sb = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
+
+  const code = str(body.code, 40).toLowerCase();
+  if (!code) return json({ error: "forbidden" }, 403);
+  const { data: shop } = await sb.from("shops")
+    .select("code,name,unit,labels,admin_code,admin_hash,admin_fails,admin_locked_until").eq("code", code).maybeSingle();
+  if (!shop) return json({ error: "forbidden" }, 403);
+
+  // ---- 통화 중 도구 호출 / 통화 종료 : 통화 시작 때 받은 세션 값으로 확인 (매번 비밀번호 확인하지 않음)
+  if (action === "tool" || action === "end") {
+    const callId = str(body.callId, 40);
+    const sess = str(body.sess, 80);
+    if (!callId || !sess) return json({ error: "forbidden" }, 403);
+    const { data: call } = await sb.from("cc_calls").select("id,line,lang,started_at,sess_hash,ended_at,booking_id,result")
+      .eq("id", callId).eq("shop_code", code).maybeSingle();
+    if (!call || !call.sess_hash || !safeEq(call.sess_hash, await sha256hex(sess))) return json({ error: "forbidden" }, 403);
+
+    if (action === "end") {
+      const sec = Math.max(0, Math.round((Date.now() - Date.parse(call.started_at)) / 1000));
+      await sb.from("cc_calls").update({
+        ended_at: new Date().toISOString(), seconds: sec, cost_won: Math.ceil((sec / 60) * WON_PER_MIN),
+        lang: str(body.lang, 10) || call.lang, sess_hash: null,
+      }).eq("id", call.id);
+      return json({ ok: true, seconds: sec });
+    }
+    if (call.ended_at) return json({ error: "ended" }, 409);
+
+    const name = str(body.name, 40);
+    const a = body.args && typeof body.args === "object" ? body.args : {};
+    let result: unknown;
+
+    if (name === "check_availability") {
+      const checkin = str(a.checkin, 10);
+      if (!isDate(checkin)) result = { ok: false, reason: "bad_date", hint: "YYYY-MM-DD" };
+      else if (checkin < kstToday()) result = { ok: false, reason: "past_date", today: kstToday() };
+      else {
+        const nights = int(a.nights, 1, 14, 1), guests = int(a.guests, 1, 30, 2);
+        result = await (await getPms(sb, code)).availability(sb, code, checkin, nights, guests);
+      }
+    } else if (name === "hold_room") {
+      const checkin = str(a.checkin, 10);
+      const args = {
+        room_id: int(a.room_id, 1, 1e12, 0), checkin, nights: int(a.nights, 1, 14, 1), guests: int(a.guests, 1, 30, 2),
+        guest_name: str(a.guest_name, 30), phone: str(a.phone, 20).replace(/[^0-9+]/g, ""),
+      };
+      if (!isDate(checkin) || !args.room_id) result = { ok: false, reason: "bad_args" };
+      else {
+        result = await (await getPms(sb, code)).hold(sb, code, args, call.lang || "");
+        if ((result as any).ok) await sb.from("cc_calls").update({ booking_id: (result as any).booking_id }).eq("id", call.id);
+      }
+    } else if (name === "send_payment_info") {
+      const bid = str(a.booking_id, 40) || call.booking_id;
+      const { data: bk } = await sb.from("cc_bookings")
+        .select("id,status,checkin,nights,guests,guest_name,total,hold_until,phone,lang,cc_rooms(name)")
+        .eq("id", bid).eq("shop_code", code).maybeSingle();
+      const { data: st } = await sb.from("cc_settings").select("pay_bank,pay_account,pay_holder,pay_note").eq("shop_code", code).maybeSingle();
+      const phone = str(a.phone, 20).replace(/[^0-9+]/g, "") || bk?.phone || "";
+      if (!bk || bk.status !== "hold") result = { ok: false, reason: "no_hold" };
+      else if (a.method === "card") {
+        result = { ok: false, reason: "card_not_ready", note: "카드결제 링크는 아직 준비 중. 계좌이체 문자로 안내할 것." };
+      } else if (!st?.pay_account || !st?.pay_bank) {
+        result = { ok: false, reason: "no_account", note: "입금 계좌가 설정돼 있지 않음. 결제 안내는 사장님이 확인 후 따로 연락드린다고 안내할 것." };
+      } else if (phone.replace(/\D/g, "").length < 9) {
+        result = { ok: false, reason: "no_phone", note: "문자를 받을 휴대폰 번호가 없음. 번호를 다시 물어보고 숫자를 한 번 따라 읽어 확인한 뒤 같은 도구를 다시 호출(phone 인자에 번호)." };
+      } else {
+        const t = payText(shop.name, st, bk);
+        const useKr = !bk.lang || String(bk.lang).toLowerCase().startsWith("ko");
+        const text = useKr ? t.kr : t.en;
+        await sb.from("cc_bookings").update({ payment_sent: true, phone, payment_text: t.kr + "\n\n" + t.en }).eq("id", bk.id);
+        const sent = await (await getSmsSender(sb, code))(sb, code, bk.id, phone, text);
+        await notifyOnce(sb, code, `[결제 대기] ${(bk as any).cc_rooms?.name ?? ""} ${bk.checkin} ${bk.nights}박 ${bk.guest_name ?? ""} ${bk.total ? won(bk.total) : ""} · ${sent.ok ? "결제 안내 문자 발송 요청함" : "문자 발송 불가(예약폰 없음) – 카운터에서 안내문 복사"} · 입금 확인되면 카운터에서 '입금 확인'`);
+        result = sent.ok
+          ? { ok: true, sms: "requested", total_text: bk.total ? won(bk.total) : "가격 미등록", pay_until: bk.hold_until ? kstClock(bk.hold_until) : "",
+              note: "결제 안내 문자를 손님 번호로 보냈다고 안내(계좌번호는 말로 부르지 말 것). 몇 분 내 도착하며 안 오면 다시 전화 달라고 안내. 입금이 확인되면 예약이 확정되고 입금 전까지 방을 잡아둔다고 안내." }
+          : { ok: false, reason: "sms_unavailable", note: "지금 문자를 보낼 수 없음. 사장님이 곧 따로 연락드려 결제 안내를 하겠다고 안내하고 계좌번호는 말하지 말 것." };
+      }
+    } else if (name === "guest_request") {
+      const room = str(a.room_label, 10), req = str(a.request, 200);
+      if (!req) result = { ok: false, reason: "empty" };
+      else {
+        const text = `${room ? room + (/^\d+$/.test(room) ? (shop.unit || "") : "") + " " : ""}${req}${a.urgent ? " (긴급)" : ""}`;
+        const sent = await notifyGuestRequest(sb, shop, room, text);
+        await sb.from("cc_calls").update({ result: "guest_request", summary: text }).eq("id", call.id);
+        result = { ok: true, delivered_to_staff_phones: sent,
+          note: sent ? "직원에게 전달됨. 직원이 확인하기 전에는 '전달했다'고만 안내하고 도착 시간을 약속하지 말 것." : "직원 폰이 연결돼 있지 않음. 접수만 되었다고 안내할 것." };
+      }
+    } else if (name === "report_call") {
+      const res = ["booked", "inquiry", "not_available", "callback", "other"].includes(a.result) ? a.result : "other";
+      const summary = str(a.summary, 200);
+      await sb.from("cc_calls").update({ result: res, summary, lang: str(a.language, 10) || call.lang }).eq("id", call.id);
+      let sent = 0;
+      // 예약은 결제 확인 때 알림이 가므로 여기선 보내지 않음. 나머지 문의는 한 번 울림
+      // 투숙객 요청을 이미 보냈다면 같은 내용을 한 번 더 보내지 않음
+      if (res !== "booked" && summary && call.result !== "guest_request") {
+        sent = await notifyOnce(sb, code, `[콜센터 문의] ${summary}${a.needs_callback ? " · 회신 필요" : ""}`);
+      }
+      result = { ok: true, notified: sent };
+    } else {
+      result = { ok: false, reason: "unknown_tool" };
+    }
+    return json({ ok: true, result });
+  }
+
+  // ---- 직원용 콜센터 앱: 이 매장에 등록된 폰(푸시 주소)만 사용 가능
+  if (action === "staff_inbox" || action === "staff_ack" || action === "staff_smsclaim" || action === "staff_smsdone") {
+    const token = typeof body.token === "string" ? body.token.slice(0, 400) : "";
+    if (!token) return json({ error: "forbidden" }, 403);
+    const { data: ft } = await sb.from("fcm_tokens").select("token").eq("shop_code", code).eq("token", token).maybeSingle();
+    if (!ft) return json({ error: "not_registered" }, 403);
+    if (action === "staff_inbox") {
+      await sb.from("cc_msgs").delete().eq("shop_code", code).lt("created_at", new Date(Date.now() - 7 * 86400_000).toISOString());
+      const { data: me } = await sb.from("fcm_tokens").select("name").eq("shop_code", code).eq("token", token).maybeSingle();
+      const role = (await roleMap(sb, code))[me?.name ?? ""] ?? "";
+      const { data } = await sb.from("cc_msgs").select("id,kind,text,created_at,acked_by,acked_at")
+        .eq("shop_code", code).order("created_at", { ascending: false }).limit(50);
+      const msgs = (data ?? []).filter((m: any) => m.kind === "req" || role === "reserve");
+      return json({ ok: true, msgs, role });
+    }
+    if (action === "staff_smsclaim") {   // 여러 예약폰 중 먼저 가져간 폰만 발송
+      const sid = str(body.id, 40);
+      const { data: got } = await sb.from("cc_sms").update({ status: "sending" })
+        .eq("id", sid).eq("shop_code", code).eq("status", "pending").gt("created_at", new Date(Date.now() - 5 * 60000).toISOString())
+        .select("to_phone,text");
+      if (!got || !got.length) return json({ ok: true, won: false });
+      return json({ ok: true, won: true, to: got[0].to_phone, text: got[0].text });
+    }
+    if (action === "staff_smsdone") {
+      const sid = str(body.id, 40), okk = body.ok === true;
+      const { data: row } = await sb.from("cc_sms").update({ status: okk ? "sent" : "failed", error: okk ? null : str(body.err, 60), done_at: new Date().toISOString() })
+        .eq("id", sid).eq("shop_code", code).eq("status", "sending").select("booking_id");
+      if (row && row.length && !okk) {
+        await notifyOnce(sb, code, `[문자 발송 실패] 결제 안내 문자가 가지 않았습니다 (${str(body.err, 40) || "원인 불명"}) · 카운터 콜센터 화면에서 '안내문 복사'로 직접 보내주세요`);
+      }
+      return json({ ok: true });
+    }
+    const id = str(body.id, 40), by = str(body.by, 12) || "직원";
+    const { data: upd } = await sb.from("cc_msgs").update({ acked_by: by, acked_at: new Date().toISOString() })
+      .eq("id", id).eq("shop_code", code).is("acked_by", null).select("id");
+    if (upd && upd.length) {
+      await broadcast(code, "cc_ack", { id, by });
+      await pushStaff(sb, code, { type: "cc_ack", id, by }, "600s");
+      return json({ ok: true, won: true, by });
+    }
+    const { data: m } = await sb.from("cc_msgs").select("acked_by").eq("id", id).eq("shop_code", code).maybeSingle();
+    return json({ ok: true, won: false, by: m?.acked_by ?? "" });
+  }
+
+  // ---- 여기부터는 관리자 비밀번호 필요 (전화 중계 서버는 통화 시작(start)에 한해 비밀 열쇠 CC_BRIDGE_KEY 로 대신 확인)
+  const bridgeKey = Deno.env.get("CC_BRIDGE_KEY") ?? "";
+  const viaBridge = action === "start" && bridgeKey.length >= 16 && typeof body.bridge_key === "string" && safeEq(body.bridge_key, bridgeKey);
+  if (!viaBridge) {
+    const ck = await checkAdmin(sb, shop, body.admin);
+    if (ck === "locked") return json({ error: "locked" }, 429);
+    if (ck !== "ok") return json({ error: "admin" }, 403);
+  }
+
+  if (action === "cc_phones") {
+    const [{ data: ft }, roles] = await Promise.all([
+      sb.from("fcm_tokens").select("name").eq("shop_code", code), roleMap(sb, code)]);
+    const cnt: Record<string, number> = {};
+    for (const r of ft ?? []) if (r.name) cnt[r.name] = (cnt[r.name] ?? 0) + 1;
+    return json({ ok: true, phones: Object.keys(cnt).sort().map((n) => ({ name: n, count: cnt[n], role: roles[n] ?? "" })) });
+  }
+  if (action === "cc_setrole") {
+    const name = str(body.name, 12), role = body.role === "reserve" ? "reserve" : body.role === "guest" ? "guest" : "";
+    if (!name || !role) return json({ error: "bad" }, 400);
+    await sb.from("cc_roles").upsert({ shop_code: code, name, role, updated_at: new Date().toISOString() });
+    return json({ ok: true });
+  }
+  if (action === "cc_log") {
+    await sb.from("cc_msgs").delete().eq("shop_code", code).lt("created_at", new Date(Date.now() - 7 * 86400_000).toISOString());
+    const { data } = await sb.from("cc_msgs").select("id,kind,text,created_at,acked_by")
+      .eq("shop_code", code).order("created_at", { ascending: false }).limit(100);
+    return json({ ok: true, msgs: data ?? [] });
+  }
+
+  if (action === "cc_payget") {
+    const { data } = await sb.from("cc_settings").select("pay_bank,pay_account,pay_holder,pay_note").eq("shop_code", code).maybeSingle();
+    return json({ ok: true, pay: data ?? { pay_bank: "", pay_account: "", pay_holder: "", pay_note: "" } });
+  }
+  if (action === "cc_paysave") {
+    await sb.from("cc_settings").upsert({
+      shop_code: code, pay_bank: str(body.bank, 20), pay_account: str(body.account, 40),
+      pay_holder: str(body.holder, 20), pay_note: str(body.note, 200), updated_at: new Date().toISOString() });
+    return json({ ok: true });
+  }
+  if (action === "cc_holds") {
+    await cleanupHolds(sb, code);
+    const { data } = await sb.from("cc_bookings").select("id,checkin,nights,guests,guest_name,total,hold_until,payment_sent,payment_text,cc_rooms(name)")
+      .eq("shop_code", code).eq("status", "hold").order("created_at", { ascending: false }).limit(30);
+    await sb.from("cc_sms").delete().eq("shop_code", code).lt("created_at", new Date(Date.now() - 7 * 86400_000).toISOString());
+    const ids = (data ?? []).map((h: any) => h.id);
+    const smsBy: Record<string, string> = {};
+    if (ids.length) {
+      const { data: sm } = await sb.from("cc_sms").select("booking_id,status,error,created_at").eq("shop_code", code).in("booking_id", ids).order("created_at", { ascending: true });
+      for (const m of sm ?? []) smsBy[m.booking_id] = m.status === "failed" ? "failed" : m.status;
+    }
+    return json({ ok: true, holds: (data ?? []).map((h: any) => ({ ...h, sms: smsBy[h.id] ?? "" })) });
+  }
+
+  if (action === "config") {
+    const [{ data: st }, { data: rooms }] = await Promise.all([
+      sb.from("cc_settings").select("info").eq("shop_code", code).maybeSingle(),
+      sb.from("cc_rooms").select("id,name,label,cap_std,cap_max,price,extra_person,active").eq("shop_code", code).order("id"),
+    ]);
+    return json({ ok: true, name: shop.name, info: st?.info ?? "", rooms: rooms ?? [], today: kstToday() });
+  }
+
+  if (action === "save") {
+    const info = typeof body.info === "string" ? body.info.slice(0, 4000) : "";
+    await sb.from("cc_settings").upsert({ shop_code: code, info, updated_at: new Date().toISOString() });
+    if (Array.isArray(body.rooms)) {
+      for (const r of body.rooms.slice(0, 60)) {
+        const row = {
+          shop_code: code, name: str(r.name, 20), label: str(r.label, 10),
+          cap_std: int(r.cap_std, 1, 30, 2), cap_max: int(r.cap_max, 1, 30, 4),
+          price: int(r.price, 0, 10_000_000, 0), extra_person: int(r.extra_person, 0, 1_000_000, 0), active: r.active !== false,
+        };
+        if (!row.name) continue;
+        if (row.cap_max < row.cap_std) row.cap_max = row.cap_std;
+        const id = int(r.id, 1, 1e12, 0);
+        if (id) await sb.from("cc_rooms").update(row).eq("id", id).eq("shop_code", code);
+        else await sb.from("cc_rooms").insert(row);
+      }
+    }
+    return json({ ok: true });
+  }
+
+  if (action === "start") {
+    // 손님 번호 7일 지나면 지우기
+    await sb.from("cc_bookings").update({ phone: null }).eq("shop_code", code).not("phone", "is", null)
+      .lt("created_at", new Date(Date.now() - 7 * 86400_000).toISOString());
+    const since = new Date(Date.now() - 3600_000).toISOString();
+    const { count } = await sb.from("cc_calls").select("id", { count: "exact", head: true }).eq("shop_code", code).gte("started_at", since);
+    if ((count ?? 0) >= CALLS_PER_HOUR) return json({ error: "too_many" }, 429);
+    const key = Deno.env.get("GEMINI_API_KEY");
+    if (!key) return json({ error: "no_key" }, 500);
+
+    // 한 번 쓰는 짧은 토큰 발급 (v1beta 우선, 안 되면 v1alpha)
+    const now = Date.now();
+    const tb = JSON.stringify({ uses: 1, expireTime: new Date(now + 30 * 60000).toISOString(), newSessionExpireTime: new Date(now + 2 * 60000).toISOString() });
+    let token = "", ver = "", detail = "";
+    for (const v of ["v1beta", "v1alpha"]) {
+      const r = await fetch(`https://generativelanguage.googleapis.com/${v}/auth_tokens`, {
+        method: "POST", headers: { "Content-Type": "application/json", "x-goog-api-key": key }, body: tb,
+      });
+      const t = await r.text();
+      if (r.ok) {
+        try { const j = JSON.parse(t); token = j.name ?? ""; } catch { /* */ }
+        if (token) { ver = v; break; }
+      }
+      detail = `${v}:${r.status}:${t.slice(0, 200)}`;
+    }
+    if (!token) { console.error("token_failed", detail); return json({ error: "token", detail }, 502); }
+
+    const line = body.line === "guest" ? "guest" : "reserve";
+    const sess = crypto.randomUUID() + crypto.randomUUID();
+    const { data: call, error } = await sb.from("cc_calls").insert({ shop_code: code, line, sess_hash: await sha256hex(sess) }).select("id").single();
+    if (error) return json({ error: "db" }, 500);
+    const [{ data: st }, { data: rooms }] = await Promise.all([
+      sb.from("cc_settings").select("info").eq("shop_code", code).maybeSingle(),
+      sb.from("cc_rooms").select("name,cap_std,cap_max").eq("shop_code", code).eq("active", true).order("id"),
+    ]);
+    return json({ ok: true, token, ver, model: MODEL, callId: call.id, sess, name: shop.name, unit: shop.unit,
+      info: st?.info ?? "", rooms: rooms ?? [], today: kstToday() });
+  }
+
+  if (action === "logs") {
+    const [{ data: calls }, { data: bks }] = await Promise.all([
+      sb.from("cc_calls").select("id,line,started_at,seconds,lang,result,summary,cost_won").eq("shop_code", code).order("started_at", { ascending: false }).limit(40),
+      sb.from("cc_bookings").select("id,room_id,checkin,nights,guests,guest_name,total,status,hold_until,payment_sent,created_at,cc_rooms(name)").eq("shop_code", code).order("created_at", { ascending: false }).limit(40),
+    ]);
+    const tot = (calls ?? []).reduce((s: number, c: any) => s + (c.seconds ?? 0), 0);
+    return json({ ok: true, calls: calls ?? [], bookings: bks ?? [], totalSeconds: tot, totalCost: Math.ceil(tot / 60 * WON_PER_MIN), wonPerMin: WON_PER_MIN });
+  }
+
+  // 연습장: 결제 완료 처리 → 예약 확정 + 헤이콜 1회 알림
+  if (action === "pay" || action === "cancel") {
+    const bid = str(body.bookingId, 40);
+    const { data: bk } = await sb.from("cc_bookings").select("id,status,checkin,nights,guests,guest_name,total,cc_rooms(name)")
+      .eq("id", bid).eq("shop_code", code).maybeSingle();
+    if (!bk) return json({ error: "not_found" }, 404);
+    if (action === "cancel") {
+      await sb.from("cc_nights").delete().eq("booking_id", bk.id);
+      await sb.from("cc_bookings").update({ status: "canceled" }).eq("id", bk.id);
+      return json({ ok: true });
+    }
+    if (bk.status !== "hold") return json({ error: "not_hold" }, 409);
+    await sb.from("cc_bookings").update({ status: "paid", hold_until: null }).eq("id", bk.id);
+    const rn = (bk as any).cc_rooms?.name ?? "";
+    const sent = await notifyOnce(sb, code,
+      `[예약 성사] ${rn} ${bk.checkin} ${bk.nights}박 ${bk.guests}명${bk.guest_name ? " " + bk.guest_name : ""}${bk.total ? " " + won(bk.total) : ""}`);
+    return json({ ok: true, notified: sent });
+  }
+
+  return json({ error: "action" }, 400);
+});

@@ -1,0 +1,14 @@
+[Unit]
+Description=콜센터 전화 중계 서버
+After=network-online.target
+
+[Service]
+WorkingDirectory=/opt/cc-bridge
+EnvironmentFile=/opt/cc-bridge/.env
+ExecStart=/usr/bin/node server.mjs
+Restart=always
+RestartSec=3
+User=ccbridge
+
+[Install]
+WantedBy=multi-user.target
