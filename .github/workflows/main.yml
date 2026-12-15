@@ -3,6 +3,7 @@ name: Build APK
 on:
   push:
     branches: [ main ]
+    paths-ignore: [ 'callcenter-staff/**', '.github/workflows/staff.yml' ]
   workflow_dispatch: {}
 
 jobs:
