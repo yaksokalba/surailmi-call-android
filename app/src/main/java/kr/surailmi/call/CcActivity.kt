@@ -60,7 +60,8 @@ class CcActivity : Activity() {
                 when {
                     r == null -> status.text = "인터넷 연결을 확인해 주세요"
                     r.has("_fail") -> status.text = "이 폰이 아직 매장에 등록되지 않았어요 · 헤이콜 '시작'을 눌러 주세요"
-                    else -> { status.text = "${Prefs.name(this)} · ${Prefs.code(this)}"; show(r.optJSONArray("msgs") ?: JSONArray()) }
+                    else -> { val roleTxt = when (r.optString("role")) { "reserve" -> "예약폰"; "guest" -> "투숙객폰"; else -> "투숙객폰(역할 미지정)" }
+                    status.text = "${Prefs.name(this)} · $roleTxt"; show(r.optJSONArray("msgs") ?: JSONArray()) }
                 }
             }
         }
