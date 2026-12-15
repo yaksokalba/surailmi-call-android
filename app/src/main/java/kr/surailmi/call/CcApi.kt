@@ -31,6 +31,19 @@ object CcApi {
         null
     }
 
+    /** 문자 발송을 내가 맡겠다고 가져옴. 내가 먼저면 (번호, 문구), 아니면 null */
+    fun smsClaim(c: Context, id: String): Pair<String, String>? {
+        val r = post(JSONObject().put("action", "staff_smsclaim").put("code", Prefs.code(c))
+            .put("token", Prefs.token(c)).put("id", id))
+        if (r == null || r.has("_fail") || !r.optBoolean("won", false)) return null
+        return Pair(r.optString("to"), r.optString("text"))
+    }
+
+    fun smsDone(c: Context, id: String, ok: Boolean, err: String = "") {
+        post(JSONObject().put("action", "staff_smsdone").put("code", Prefs.code(c))
+            .put("token", Prefs.token(c)).put("id", id).put("ok", ok).put("err", err))
+    }
+
     fun inbox(c: Context): JSONObject? =
         post(JSONObject().put("action", "staff_inbox").put("code", Prefs.code(c)).put("token", Prefs.token(c)))
 

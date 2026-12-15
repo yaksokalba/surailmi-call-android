@@ -129,6 +129,7 @@ class HeyBellFcm : FirebaseMessagingService() {
                 } catch (e: Exception) { CcNotes.info(this, ccId, d["text"] ?: "") }
                 CcNotes.changed++; return
             }
+            "cc_sms" -> { CcSms.handle(this, ccId); return }
             "cc_info" -> { CcNotes.info(this, ccId, d["text"] ?: ""); CcNotes.changed++; return }
             "cc_ack" -> {
                 try {

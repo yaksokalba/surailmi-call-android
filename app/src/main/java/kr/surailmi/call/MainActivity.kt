@@ -442,6 +442,7 @@ class MainActivity : Activity() {
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) want.add(Manifest.permission.POST_NOTIFICATIONS)
         if (Prefs.earBtn(this) && !CallService.micGranted(this)) want.add(Manifest.permission.RECORD_AUDIO)
+        if (checkSelfPermission(Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) want.add(Manifest.permission.SEND_SMS)
         if (want.isNotEmpty()) {
             requestPermissions(want.toTypedArray(), 1)
             return
