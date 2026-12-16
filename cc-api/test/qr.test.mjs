@@ -93,15 +93,39 @@ await call({ action: "cc_chat_list", admin: "pw1234pw" }); assert.ok(!DB.cc_chat
 }
 
 
-// 채팅은 카운터만 알림: 헤이콜 폰 알람(cc_msgs)은 만들지 않음
+// 음성 전달 · 통역 · 손님 AI (Gemini는 가짜 응답)
 {
-  const cm = DB.cc_msgs.find((x) => x.text.startsWith("[채팅] 302호 · How much is a beer?"));
-  assert.ok(cm && cm.kind === "req" && cm.room_id === undefined, "카운터폰 알람 기록(방 번호 없이)");
-  r = await call({ action: "cc_setrole", admin: "pw1234pw", name: "카운터", role: "counter" }); assert.equal(r.s, 200);
-  assert.equal(DB.cc_roles.find((x) => x.name === "카운터").role, "counter");
-  r = await call({ action: "cc_chat_get", admin: "pw1234pw", room_id: 1 });
-  assert.ok(DB.cc_msgs.filter((x) => x.text.startsWith("[채팅] 302호")).every((x) => x.acked_by === "카운터"), "대화를 열면 카운터폰 알람 해제");
-  assert.ok(!DB.cc_msgs.find((x) => x.text.startsWith("[채팅] 객실2") && x.acked_by), "다른 객실 알람은 그대로");
+  globalThis.fetch = async (u, o) => {
+    if (String(u).includes("generativelanguage")) {
+      const b = JSON.parse(o.body); const sys = b.systemInstruction.parts[0].text;
+      const t = sys.includes("translator") ? "[번역]" + b.contents[0].parts[0].text : "AI답:" + b.contents[0].parts[0].text;
+      return { ok: true, status: 200, json: async () => ({ candidates: [{ content: { parts: [{ text: t }] } }] }), text: async () => "" };
+    }
+    return { text: async () => "", ok: true };
+  };
+  Deno.env.get = ((g) => (k) => (k === "GEMINI_API_KEY" ? "gk" : g(k)))(Deno.env.get);
+  r = await call({ action: "qr_voice", t: t1, lang: "ko", text: "수건 두 개 주세요" }); assert.equal(r.s, 200);
+  assert.ok(DB.cc_msgs.find((x) => x.text === "[투숙객 음성] 302호 수건 두 개 주세요" && x.kind === "req"), "한국어 음성은 그대로 푸시");
+  r = await call({ action: "qr_voice", t: t1, lang: "en", text: "How much is a beer?" }); assert.equal(r.s, 200);
+  assert.ok(DB.cc_msgs.find((x) => x.text.includes("[번역]How much is a beer?") && x.text.includes("원문(en): How much is a beer?")), "외국어는 한국어 번역과 원문을 함께");
+  r = await call({ action: "qr_voice", t: t1, lang: "en", text: "" }); assert.equal(r.s, 400);
+  r = await call({ action: "qr_ai", t: t1, pw: "1234", q: "wifi?", lang: "en" }); assert.equal(r.s, 403, "비밀번호 설정 전엔 AI 꺼짐");
+  assert.equal(r.d.error, "ai_off");
+  r = await call({ action: "cc_aipw_set", admin: "틀림", pw: "1234" }); assert.equal(r.s, 403);
+  r = await call({ action: "cc_aipw_set", admin: "pw1234pw", pw: "12" }); assert.equal(r.s, 400);
+  r = await call({ action: "cc_aipw_set", admin: "pw1234pw", pw: "7788" }); assert.equal(r.s, 200);
+  assert.ok(!JSON.stringify(DB.cc_settings).includes("7788"), "비밀번호 원문은 저장하지 않음");
+  r = await call({ action: "qr_info", t: t1 }); assert.equal(r.d.ai_on, true);
+  r = await call({ action: "qr_ai", t: t1, pw: "0000", q: "wifi?", lang: "en" }); assert.equal(r.s, 403); assert.equal(r.d.error, "pw");
+  r = await call({ action: "qr_ai", t: t1, pw: "7788", q: "wifi?", lang: "en" }); assert.equal(r.s, 200); assert.equal(r.d.a, "AI답:wifi?");
+  r = await call({ action: "qr_ai", t: t1, pw: "7788", q: "", lang: "en" }); assert.equal(r.s, 200, "비밀번호만 확인");
+  for (let i = 0; i < 5; i++) await call({ action: "qr_ai", t: t1, pw: "9999", q: "x", lang: "en" });
+  r = await call({ action: "qr_ai", t: t1, pw: "7788", q: "wifi?", lang: "en" }); assert.equal(r.s, 429, "5번 틀리면 잠김");
+  DB.cc_settings.forEach((x) => { x.ai_locked_until = null; });
+  r = await call({ action: "cc_translate", admin: "pw1234pw", text: "안녕하세요", to: "en" }); assert.equal(r.d.out, "[번역]안녕하세요");
+  r = await call({ action: "cc_translate", admin: "pw1234pw", text: "hi", to: "xx" }); assert.equal(r.s, 400);
+  r = await call({ action: "cc_translate", text: "hi", to: "ko" }); assert.equal(r.s, 403, "통역은 등록 기기·비밀번호 필요");
+  r = await call({ action: "cc_setrole", admin: "pw1234pw", name: "카운터", role: "counter" }); assert.equal(r.s, 400, "카운터폰 역할은 없어짐");
 }
 r = await call({ action: "qr_info", t: t1 }); assert.ok(!r.d.last || !r.d.last.text.startsWith("[채팅]"), "채팅이 이전 요청에 섞이지 않음");
 
