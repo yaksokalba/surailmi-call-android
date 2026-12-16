@@ -471,16 +471,18 @@ Deno.serve(async (req: Request) => {
       const lg = QR_LANGS.includes(str(body.lang, 5).toLowerCase()) ? str(body.lang, 5).toLowerCase() : "en";
       const { data: row } = await sb.from("cc_chat").insert({ shop_code: code, room_id: room.id, who: "guest", text, lang: lg }).select("id").single();
       await broadcast(code, "cc_chat", { room_id: room.id });   // 내용은 싣지 않음. 카운터가 새로 불러옴
-      // 헤이콜 폰(예약폰·투숙객폰)도 확인을 누를 때까지 소리·진동. 방 번호를 싣지 않아 손님 화면의 '이전 요청'에는 섞이지 않음
-      await ccSendFull(sb, code, "req", `[채팅] ${rt} · ${text.slice(0, 80)}`);
       return json({ ok: true, id: row?.id ?? 0 });
     }
     if (action === "qr_chat_poll") {   // 이 객실의 최근 12시간 대화만 (앞 손님 대화가 다음 손님에게 보이지 않게)
       const after = int(body.after, 0, 1e15, 0);
+      const since = new Date(Date.now() - 12 * 3600_000).toISOString();
+      // 손님이 이 화면을 열어 직원 글을 받으면 '읽음'
+      await sb.from("cc_chat").update({ read_at: new Date().toISOString() }).eq("room_id", room.id).eq("who", "staff").is("read_at", null).gt("created_at", since);
+      const { data: rd } = await sb.from("cc_chat").select("id").eq("room_id", room.id).eq("who", "guest").gt("created_at", since).not("read_at", "is", null);
       const { data } = await sb.from("cc_chat").select("id,who,text,created_at")
         .eq("room_id", room.id).gt("id", after).gt("created_at", new Date(Date.now() - 12 * 3600_000).toISOString())
         .order("id", { ascending: true }).limit(100);
-      return json({ ok: true, msgs: data ?? [] });
+      return json({ ok: true, msgs: data ?? [], read_ids: (rd ?? []).map((x: any) => x.id) });
     }
     if (action === "qr_info") {
       await ensureQrItems(sb, code);
@@ -614,9 +616,12 @@ Deno.serve(async (req: Request) => {
   }
   if (action === "cc_chat_get") {
     const rid = int(body.room_id, 1, 1e12, 0); if (!rid) return json({ error: "bad" }, 400);
+    // 카운터가 대화를 열어 보면 손님 글은 '읽음'
+    await sb.from("cc_chat").update({ read_at: new Date().toISOString() }).eq("shop_code", code).eq("room_id", rid).eq("who", "guest").is("read_at", null);
     const { data } = await sb.from("cc_chat").select("id,who,text,lang,created_at").eq("shop_code", code).eq("room_id", rid)
       .gt("id", int(body.after, 0, 1e15, 0)).order("id", { ascending: true }).limit(200);
-    return json({ ok: true, msgs: data ?? [] });
+    const { data: rd } = await sb.from("cc_chat").select("id").eq("shop_code", code).eq("room_id", rid).eq("who", "staff").not("read_at", "is", null);
+    return json({ ok: true, msgs: data ?? [], read_ids: (rd ?? []).map((x: any) => x.id) });
   }
   if (action === "cc_chat_send") {
     const rid = int(body.room_id, 1, 1e12, 0), text = str(body.text, 500); if (!rid || !text) return json({ error: "bad" }, 400);

@@ -79,10 +79,22 @@ DB.cc_chat.find((x) => x.id === c1).created_at = new Date(Date.now() - 13 * 3600
 r = await call({ action: "qr_chat_poll", t: t1, after: 0 }); assert.ok(!r.d.msgs.find((x) => x.id === c1), "12시간 지난 대화는 손님에게 안 보임");
 DB.cc_chat.find((x) => x.id === c1).created_at = new Date(Date.now() - 8 * 86400e3).toISOString();
 await call({ action: "cc_chat_list", admin: "pw1234pw" }); assert.ok(!DB.cc_chat.find((x) => x.id === c1), "7일 지난 대화 삭제");
+{
+  const rr = await call({ action: "qr_chat_send", t: t2, lang: "ko", text: "읽음시험" }); assert.equal(rr.s, 200);
+  const gid = rr.d.id;
+  let p = await call({ action: "qr_chat_poll", t: t2, after: 0 }); assert.ok(!p.d.read_ids.includes(gid), "카운터가 보기 전엔 읽음 아님");
+  let g = await call({ action: "cc_chat_get", admin: "pw1234pw", room_id: 2 }); assert.ok(g.d.msgs.find((x) => x.id === gid));
+  p = await call({ action: "qr_chat_poll", t: t2, after: 0 }); assert.ok(p.d.read_ids.includes(gid), "카운터가 읽으면 손님 화면에 읽음");
+  await call({ action: "cc_chat_send", admin: "pw1234pw", room_id: 2, text: "답장" });
+  g = await call({ action: "cc_chat_get", admin: "pw1234pw", room_id: 2 });
+  const sid = g.d.msgs.find((x) => x.who === "staff").id; assert.ok(!g.d.read_ids.includes(sid), "손님이 보기 전엔 안 읽음");
+  await call({ action: "qr_chat_poll", t: t2, after: 0 });
+  g = await call({ action: "cc_chat_get", admin: "pw1234pw", room_id: 2, after: 9999 }); assert.ok(g.d.read_ids.includes(sid), "손님이 읽으면 카운터에 읽음");
+}
 
 
-// 채팅 → 헤이콜 폰 알람(cc_msgs req) , 손님 화면 '이전 요청'에는 안 섞임
-assert.ok(DB.cc_msgs.find((x) => x.text.startsWith("[채팅] 302호 · How much is a beer?") && x.kind === "req" && x.room_id === undefined), "채팅이 헤이콜 알람으로 감");
+// 채팅은 카운터만 알림: 헤이콜 폰 알람(cc_msgs)은 만들지 않음
+assert.ok(!DB.cc_msgs.find((x) => x.text.startsWith("[채팅]")), "채팅은 헤이콜 폰으로 가지 않음");
 r = await call({ action: "qr_info", t: t1 }); assert.ok(!r.d.last || !r.d.last.text.startsWith("[채팅]"), "채팅이 이전 요청에 섞이지 않음");
 
 // 기기 등록: 비밀번호 1번 → 보기·답장은 비밀번호 없이, 수정은 비밀번호
