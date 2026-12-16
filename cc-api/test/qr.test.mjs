@@ -50,11 +50,9 @@ r = await call({ action: "qr_status", t: t1, id: id1 }); assert.deepEqual([r.d.a
 r = await call({ action: "qr_status", t: t2, id: id1 }); assert.equal(r.d.found, false, "다른 객실은 못 봄");
 r = await call({ action: "qr_info", t: t1 }); assert.equal(r.d.last.by, "민수");
 
-// 남용 방지: 10분에 3번
-r = await call({ action: "qr_request", t: t1, lang: "ko", items: [{ key: "pillow", qty: 1 }] }); assert.equal(r.s, 200);
-r = await call({ action: "qr_request", t: t1, lang: "ko", items: [{ key: "pillow", qty: 1 }] }); assert.equal(r.s, 200);
-r = await call({ action: "qr_request", t: t1, lang: "ko", items: [{ key: "pillow", qty: 1 }] }); assert.equal(r.s, 429);
-r = await call({ action: "qr_request", t: t2, lang: "ko", items: [{ key: "towel", qty: 1 }] }); assert.equal(r.s, 200, "다른 객실은 영향 없음");
+// 횟수 제한 없음: 연속 10번도 모두 통과
+for (let i = 0; i < 10; i++) { r = await call({ action: "qr_request", t: t1, lang: "ko", items: [{ key: "pillow", qty: 1 }] }); assert.equal(r.s, 200); }
+r = await call({ action: "qr_request", t: t2, lang: "ko", items: [{ key: "towel", qty: 1 }] }); assert.equal(r.s, 200);
 assert.ok(DB.cc_msgs.find((x) => x.text.startsWith("[투숙객 요청] 풀빌라B")));
 
 // 관리자: 항목 추가/삭제, 객실 끄기·열쇠 교체

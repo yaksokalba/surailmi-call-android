@@ -285,8 +285,7 @@ const QR_DEFAULTS = [
   { key: "repair", kind: "one", max_qty: 1, name_ko: "시설 고장·수리", name_en: "Something is broken", name_ja: "故障・修理", name_zh: "设施故障/报修" },
 ];
 const QR_LANGS = ["ko", "en", "ja", "zh"];
-const QR_PER_10MIN = 3;          // 객실당 10분에 3번까지
-const QR_PER_HOUR_SHOP = 200;    // 가게 전체 시간당 한도
+// QR 요청 횟수 제한 없음 (사장 결정). 악용 시 카운터에서 객실 QR 끄기/바꾸기로 차단
 function newToken(): string { return crypto.randomUUID().replace(/-/g, "").slice(0, 16); }
 async function ensureQrItems(sb: any, code: string) {
   const { count } = await sb.from("cc_qr_items").select("id", { count: "exact", head: true }).eq("shop_code", code);
@@ -496,12 +495,6 @@ Deno.serve(async (req: Request) => {
       else { const q = Math.min(d.max_qty, int(p?.qty, 1, 1000, 0)); if (q) parts.push(`${d.name_ko} ${q}개`); }
     }
     if (!parts.length && !memo) return json({ error: "empty" }, 400);
-    const { count: rc } = await sb.from("cc_msgs").select("id", { count: "exact", head: true })
-      .eq("room_id", room.id).gte("created_at", new Date(Date.now() - 10 * 60000).toISOString());
-    if ((rc ?? 0) >= QR_PER_10MIN) return json({ error: "too_many" }, 429);
-    const { count: sc } = await sb.from("cc_msgs").select("id", { count: "exact", head: true })
-      .eq("shop_code", code).not("room_id", "is", null).gte("created_at", new Date(Date.now() - 3600_000).toISOString());
-    if ((sc ?? 0) >= QR_PER_HOUR_SHOP) return json({ error: "too_many" }, 429);
     const tag = lang === "ko" ? "" : ` [${lang.toUpperCase()}]`;
     const text = `[투숙객 요청] ${rt} ${parts.join(", ")}${memo ? (parts.length ? " · " : "") + "메모: " + memo : ""}${tag}`;
     const r = await ccSendFull(sb, code, "req", text, room.id);
