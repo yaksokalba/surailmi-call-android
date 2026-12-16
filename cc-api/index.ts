@@ -460,10 +460,24 @@ Deno.serve(async (req: Request) => {
   }
 
   // ---- 객실 QR 손님 페이지: 객실 QR 열쇠(qr_token)로만 확인 (관리자 비밀번호 아님)
-  if (action === "qr_info" || action === "qr_request" || action === "qr_status") {
+  if (action === "qr_info" || action === "qr_request" || action === "qr_status" || action === "qr_chat_send" || action === "qr_chat_poll") {
     const room = await qrRoom(sb, code, body.t);
     if (!room) return json({ error: "forbidden" }, 403);
     const rt = roomText(room, shop.unit || "");
+    if (action === "qr_chat_send") {   // 손님 → 직원 (카운터 화면에만 알림, 헤이콜 폰은 울리지 않음)
+      const text = str(body.text, 300); if (!text) return json({ error: "empty" }, 400);
+      const lg = QR_LANGS.includes(str(body.lang, 5).toLowerCase()) ? str(body.lang, 5).toLowerCase() : "en";
+      const { data: row } = await sb.from("cc_chat").insert({ shop_code: code, room_id: room.id, who: "guest", text, lang: lg }).select("id").single();
+      await broadcast(code, "cc_chat", { room_id: room.id });   // 내용은 싣지 않음. 카운터가 비밀번호로 새로 불러옴
+      return json({ ok: true, id: row?.id ?? 0 });
+    }
+    if (action === "qr_chat_poll") {   // 이 객실의 최근 12시간 대화만 (앞 손님 대화가 다음 손님에게 보이지 않게)
+      const after = int(body.after, 0, 1e15, 0);
+      const { data } = await sb.from("cc_chat").select("id,who,text,created_at")
+        .eq("room_id", room.id).gt("id", after).gt("created_at", new Date(Date.now() - 12 * 3600_000).toISOString())
+        .order("id", { ascending: true }).limit(100);
+      return json({ ok: true, msgs: data ?? [] });
+    }
     if (action === "qr_info") {
       await ensureQrItems(sb, code);
       const { data: items } = await sb.from("cc_qr_items").select("key,kind,max_qty,name_ko,name_en,name_ja,name_zh")
@@ -552,6 +566,35 @@ Deno.serve(async (req: Request) => {
       for (const m of sm ?? []) smsBy[m.booking_id] = m.status === "failed" ? "failed" : m.status;
     }
     return json({ ok: true, holds: (data ?? []).map((h: any) => ({ ...h, sms: smsBy[h.id] ?? "" })) });
+  }
+
+  if (action === "cc_chat_list") {   // 대화가 있는 객실 목록 + 답을 기다리는 손님 메시지 수
+    await sb.from("cc_chat").delete().eq("shop_code", code).lt("created_at", new Date(Date.now() - 7 * 86400_000).toISOString());
+    const { data: ms } = await sb.from("cc_chat").select("id,room_id,who,text,created_at").eq("shop_code", code)
+      .order("id", { ascending: false }).limit(500);
+    const { data: rooms } = await sb.from("cc_rooms").select("id,name,label").eq("shop_code", code);
+    const by: Record<number, any> = {};
+    for (const m of ms ?? []) {   // 새것부터: 처음 만난 것이 마지막 메시지, 직원 답을 만나기 전까지의 손님 글이 '대기'
+      const o = by[m.room_id] ?? (by[m.room_id] = { room_id: m.room_id, last: m.text, last_who: m.who, last_at: m.created_at, waiting: 0, seen_staff: false });
+      if (m.who === "staff") o.seen_staff = true; else if (!o.seen_staff) o.waiting++;
+    }
+    const nm: Record<number, string> = {}; for (const r of rooms ?? []) nm[r.id] = roomText(r, shop.unit || "");
+    const list = Object.values(by).map((o: any) => ({ room_id: o.room_id, room: nm[o.room_id] ?? "", last: o.last, last_who: o.last_who, last_at: o.last_at, waiting: o.waiting }));
+    list.sort((a: any, b: any) => (b.waiting > 0 ? 1 : 0) - (a.waiting > 0 ? 1 : 0) || (a.last_at < b.last_at ? 1 : -1));
+    return json({ ok: true, rooms: list, waiting: list.reduce((s: number, x: any) => s + x.waiting, 0) });
+  }
+  if (action === "cc_chat_get") {
+    const rid = int(body.room_id, 1, 1e12, 0); if (!rid) return json({ error: "bad" }, 400);
+    const { data } = await sb.from("cc_chat").select("id,who,text,lang,created_at").eq("shop_code", code).eq("room_id", rid)
+      .gt("id", int(body.after, 0, 1e15, 0)).order("id", { ascending: true }).limit(200);
+    return json({ ok: true, msgs: data ?? [] });
+  }
+  if (action === "cc_chat_send") {
+    const rid = int(body.room_id, 1, 1e12, 0), text = str(body.text, 500); if (!rid || !text) return json({ error: "bad" }, 400);
+    const { data: rm } = await sb.from("cc_rooms").select("id").eq("id", rid).eq("shop_code", code).maybeSingle();
+    if (!rm) return json({ error: "bad" }, 400);
+    await sb.from("cc_chat").insert({ shop_code: code, room_id: rid, who: "staff", text });
+    return json({ ok: true });
   }
 
   if (action === "cc_qr_get") {

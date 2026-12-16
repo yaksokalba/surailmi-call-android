@@ -55,6 +55,31 @@ for (let i = 0; i < 10; i++) { r = await call({ action: "qr_request", t: t1, lan
 r = await call({ action: "qr_request", t: t2, lang: "ko", items: [{ key: "towel", qty: 1 }] }); assert.equal(r.s, 200);
 assert.ok(DB.cc_msgs.find((x) => x.text.startsWith("[투숙객 요청] 풀빌라B")));
 
+
+// 1:1 채팅
+r = await call({ action: "qr_chat_send", t: "엉터리엉터리엉터리엉터리", text: "hi" }); assert.equal(r.s, 403);
+r = await call({ action: "qr_chat_send", t: t1, text: "   " }); assert.equal(r.s, 400);
+r = await call({ action: "qr_chat_send", t: t1, lang: "en", text: "How much is a beer?" }); assert.equal(r.s, 200); const c1 = r.d.id; assert.ok(c1);
+r = await call({ action: "qr_chat_send", t: t1, lang: "ko", text: "그리고 얼음도요" }); assert.equal(r.s, 200);
+r = await call({ action: "qr_chat_send", t: t2, lang: "ko", text: "수영장 몇시까지?" }); assert.equal(r.s, 200);
+r = await call({ action: "cc_chat_list", admin: "틀림" }); assert.equal(r.s, 403);
+r = await call({ action: "cc_chat_list", admin: "pw1234pw" });
+assert.equal(r.d.waiting, 3); assert.equal(r.d.rooms.find((x) => x.room_id === 1).waiting, 2); assert.equal(r.d.rooms.find((x) => x.room_id === 1).room, "302호");
+r = await call({ action: "cc_chat_get", admin: "pw1234pw", room_id: 1 }); assert.deepEqual(r.d.msgs.map((x) => x.who), ["guest", "guest"]);
+r = await call({ action: "cc_chat_send", admin: "pw1234pw", room_id: 1, text: "맥주는 5,000원입니다" }); assert.equal(r.s, 200);
+r = await call({ action: "cc_chat_send", admin: "pw1234pw", room_id: 99, text: "x" }); assert.equal(r.s, 400, "없는 객실");
+r = await call({ action: "cc_chat_list", admin: "pw1234pw" });
+assert.equal(r.d.rooms.find((x) => x.room_id === 1).waiting, 0, "직원이 답하면 대기 0"); assert.equal(r.d.waiting, 1);
+r = await call({ action: "qr_chat_poll", t: t1, after: 0 }); assert.deepEqual(r.d.msgs.map((x) => x.who), ["guest", "guest", "staff"]);
+const lastId = r.d.msgs[2].id;
+r = await call({ action: "qr_chat_poll", t: t1, after: lastId }); assert.equal(r.d.msgs.length, 0);
+r = await call({ action: "qr_chat_poll", t: t2, after: 0 }); assert.equal(r.d.msgs.length, 1, "다른 객실 대화는 안 보임");
+for (let i = 0; i < 10; i++) { r = await call({ action: "qr_chat_send", t: t1, lang: "ko", text: "m" + i }); assert.equal(r.s, 200); }
+DB.cc_chat.find((x) => x.id === c1).created_at = new Date(Date.now() - 13 * 3600e3).toISOString();
+r = await call({ action: "qr_chat_poll", t: t1, after: 0 }); assert.ok(!r.d.msgs.find((x) => x.id === c1), "12시간 지난 대화는 손님에게 안 보임");
+DB.cc_chat.find((x) => x.id === c1).created_at = new Date(Date.now() - 8 * 86400e3).toISOString();
+await call({ action: "cc_chat_list", admin: "pw1234pw" }); assert.ok(!DB.cc_chat.find((x) => x.id === c1), "7일 지난 대화 삭제");
+
 // 관리자: 항목 추가/삭제, 객실 끄기·열쇠 교체
 r = await call({ action: "cc_qr_items_save", admin: "pw1234pw", items: [{ key: "towel", kind: "qty", max_qty: 3, name_ko: "수건" }, { name_ko: "생수", kind: "qty", max_qty: 5, name_en: "Water" }] }); assert.equal(r.s, 200);
 r = await call({ action: "cc_qr_get", admin: "pw1234pw" }); const custom = r.d.items.find((x) => x.name_ko === "생수"); assert.ok(/^c[a-z0-9]+$/.test(custom.key));
