@@ -150,6 +150,29 @@ r = await call({ action: "cc_devrevokeall", dev: dev2 }); assert.equal(r.s, 403,
 r = await call({ action: "cc_devrevokeall", admin: "pw1234pw" }); assert.equal(r.s, 200);
 r = await call({ action: "cc_log", dev: dev2 }); assert.equal(r.s, 403);
 
+// 손님 AI 실시간 음성: 비밀번호 필요, 투숙객 통화로 시작, 예약·결제 도구 차단, 직원 호출은 QR 객실로 고정
+{
+  const f0 = globalThis.fetch;
+  globalThis.fetch = async (u, o) => String(u).includes("auth_tokens")
+    ? { ok: true, status: 200, text: async () => JSON.stringify({ name: "auth_tokens/tok1" }) } : f0(u, o);
+  let g = await call({ action: "qr_ai_start", t: t1, pw: "0000" }); assert.equal(g.s, 403); assert.equal(g.d.error, "pw");
+  g = await call({ action: "qr_ai_start", t: "엉터리엉터리엉터리엉터리", pw: "7788" }); assert.equal(g.s, 403);
+  DB.cc_settings.forEach((x) => { x.ai_fails = 0; x.ai_locked_until = null; });
+  g = await call({ action: "qr_ai_start", t: t1, pw: "7788" }); assert.equal(g.s, 200, JSON.stringify(g.d));
+  assert.equal(g.d.token, "auth_tokens/tok1"); assert.equal(g.d.room, "302호");
+  let cid = String(g.d.callId); const sess = g.d.sess;
+  const row = DB.cc_calls.find((x) => String(x.id) === cid); row.id = cid = "call" + cid;   // 실서버 id는 문자열
+  assert.equal(row.line, "guest"); assert.equal(row.room_id, 1);
+  let tl = await call({ action: "tool", callId: cid, sess, name: "hold_room", args: { room_id: 1, checkin: "2099-01-01" } });
+  assert.equal(tl.d.result.reason, "not_allowed", "예약 도구 차단");
+  tl = await call({ action: "tool", callId: cid, sess, name: "send_payment_info", args: {} }); assert.equal(tl.d.result.reason, "not_allowed");
+  tl = await call({ action: "tool", callId: cid, sess, name: "guest_request", args: { room_label: "999", request: "수건 2개, 지금 바로" } });
+  assert.equal(tl.d.result.ok, true);
+  const gm = DB.cc_msgs.find((x) => x.text.startsWith("[투숙객 AI]"));
+  assert.equal(gm.text, "[투숙객 AI] 302호 수건 2개, 지금 바로"); assert.equal(gm.room_id, 1); assert.equal(gm.kind, "req");
+  globalThis.fetch = f0;
+}
+
 // 관리자: 항목 추가/삭제, 객실 끄기·열쇠 교체
 r = await call({ action: "cc_qr_items_save", admin: "pw1234pw", items: [{ key: "towel", kind: "qty", max_qty: 3, name_ko: "수건" }, { name_ko: "생수", kind: "qty", max_qty: 5, name_en: "Water" }] }); assert.equal(r.s, 200);
 r = await call({ action: "cc_qr_get", admin: "pw1234pw" }); const custom = r.d.items.find((x) => x.name_ko === "생수"); assert.ok(/^c[a-z0-9]+$/.test(custom.key));

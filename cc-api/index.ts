@@ -341,6 +341,43 @@ async function checkAiPw(sb: any, code: string, pw: unknown): Promise<"ok" | "ba
   await sb.from("cc_settings").update(fails >= 5 ? { ai_fails: 0, ai_locked_until: new Date(Date.now() + 15 * 60000).toISOString() } : { ai_fails: fails }).eq("shop_code", code);
   return "bad";
 }
+async function startLive(sb: any, shop: any, code: string, line: string, roomId: number | null): Promise<Response> {
+    // 손님 번호 7일 지나면 지우기
+    await sb.from("cc_bookings").update({ phone: null }).eq("shop_code", code).not("phone", "is", null)
+      .lt("created_at", new Date(Date.now() - 7 * 86400_000).toISOString());
+    const since = new Date(Date.now() - 3600_000).toISOString();
+    const { count } = await sb.from("cc_calls").select("id", { count: "exact", head: true }).eq("shop_code", code).gte("started_at", since);
+    if ((count ?? 0) >= CALLS_PER_HOUR) return json({ error: "too_many" }, 429);
+    const key = Deno.env.get("GEMINI_API_KEY");
+    if (!key) return json({ error: "no_key" }, 500);
+
+    // 한 번 쓰는 짧은 토큰 발급 (v1beta 우선, 안 되면 v1alpha)
+    const now = Date.now();
+    const tb = JSON.stringify({ uses: 1, expireTime: new Date(now + 30 * 60000).toISOString(), newSessionExpireTime: new Date(now + 2 * 60000).toISOString() });
+    let token = "", ver = "", detail = "";
+    for (const v of ["v1beta", "v1alpha"]) {
+      const r = await fetch(`https://generativelanguage.googleapis.com/${v}/auth_tokens`, {
+        method: "POST", headers: { "Content-Type": "application/json", "x-goog-api-key": key }, body: tb,
+      });
+      const t = await r.text();
+      if (r.ok) {
+        try { const j = JSON.parse(t); token = j.name ?? ""; } catch { /* */ }
+        if (token) { ver = v; break; }
+      }
+      detail = `${v}:${r.status}:${t.slice(0, 200)}`;
+    }
+    if (!token) { console.error("token_failed", detail); return json({ error: "token", detail }, 502); }
+
+    const sess = crypto.randomUUID() + crypto.randomUUID();
+    const { data: call, error } = await sb.from("cc_calls").insert({ shop_code: code, line, sess_hash: await sha256hex(sess), ...(roomId ? { room_id: roomId } : {}) }).select("id").single();
+    if (error) return json({ error: "db" }, 500);
+    const [{ data: st }, { data: rooms }] = await Promise.all([
+      sb.from("cc_settings").select("info").eq("shop_code", code).maybeSingle(),
+      sb.from("cc_rooms").select("name,cap_std,cap_max").eq("shop_code", code).eq("active", true).order("id"),
+    ]);
+    return json({ ok: true, token, ver, model: MODEL, callId: call.id, sess, name: shop.name, unit: shop.unit,
+      info: st?.info ?? "", rooms: rooms ?? [], today: kstToday() });
+}
 // ---------------------------------------------------------------- 진입점
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
@@ -361,7 +398,7 @@ Deno.serve(async (req: Request) => {
     const callId = str(body.callId, 40);
     const sess = str(body.sess, 80);
     if (!callId || !sess) return json({ error: "forbidden" }, 403);
-    const { data: call } = await sb.from("cc_calls").select("id,line,lang,started_at,sess_hash,ended_at,booking_id,result")
+    const { data: call } = await sb.from("cc_calls").select("id,line,lang,started_at,sess_hash,ended_at,booking_id,result,room_id")
       .eq("id", callId).eq("shop_code", code).maybeSingle();
     if (!call || !call.sess_hash || !safeEq(call.sess_hash, await sha256hex(sess))) return json({ error: "forbidden" }, 403);
 
@@ -376,6 +413,8 @@ Deno.serve(async (req: Request) => {
     if (call.ended_at) return json({ error: "ended" }, 409);
 
     const name = str(body.name, 40);
+    // 투숙객 AI 통화에서는 직원 호출·보고만 허용 (예약·결제 도구 차단)
+    if (call.line === "guest" && call.room_id && !["guest_request", "report_call"].includes(name)) return json({ ok: true, result: { ok: false, reason: "not_allowed" } });
     const a = body.args && typeof body.args === "object" ? body.args : {};
     let result: unknown;
 
@@ -425,11 +464,17 @@ Deno.serve(async (req: Request) => {
           : { ok: false, reason: "sms_unavailable", note: "지금 문자를 보낼 수 없음. 사장님이 곧 따로 연락드려 결제 안내를 하겠다고 안내하고 계좌번호는 말하지 말 것." };
       }
     } else if (name === "guest_request") {
-      const room = str(a.room_label, 10), req = str(a.request, 200);
+      let room = str(a.room_label, 10); const req = str(a.request, 200);
+      let rid: number | undefined;
+      if (call.room_id) {   // QR로 들어온 손님: 객실은 QR로 확정 (AI가 말한 번호는 무시)
+        const { data: rr } = await sb.from("cc_rooms").select("id,name,label").eq("id", call.room_id).eq("shop_code", code).maybeSingle();
+        if (rr) { room = roomText(rr, shop.unit || ""); rid = rr.id; }
+      }
       if (!req) result = { ok: false, reason: "empty" };
       else {
         const text = `${room ? room + (/^\d+$/.test(room) ? (shop.unit || "") : "") + " " : ""}${req}${a.urgent ? " (긴급)" : ""}`;
-        const sent = await notifyGuestRequest(sb, shop, room, text);
+        const sent = rid ? (await ccSendFull(sb, code, "req", `[투숙객 AI] ${room} ${req}${a.urgent ? " (긴급)" : ""}`.slice(0, 600), rid)).n
+          : await notifyGuestRequest(sb, shop, room, text);
         await sb.from("cc_calls").update({ result: "guest_request", summary: text }).eq("id", call.id);
         result = { ok: true, delivered_to_staff_phones: sent,
           note: sent ? "직원에게 전달됨. 직원이 확인하기 전에는 '전달했다'고만 안내하고 도착 시간을 약속하지 말 것." : "직원 폰이 연결돼 있지 않음. 접수만 되었다고 안내할 것." };
@@ -496,7 +541,7 @@ Deno.serve(async (req: Request) => {
   }
 
   // ---- 객실 QR 손님 페이지: 객실 QR 열쇠(qr_token)로만 확인 (관리자 비밀번호 아님)
-  if (action === "qr_info" || action === "qr_request" || action === "qr_status" || action === "qr_chat_send" || action === "qr_chat_poll" || action === "qr_voice" || action === "qr_ai") {
+  if (action === "qr_info" || action === "qr_request" || action === "qr_status" || action === "qr_chat_send" || action === "qr_chat_poll" || action === "qr_voice" || action === "qr_ai" || action === "qr_ai_start") {
     const room = await qrRoom(sb, code, body.t);
     if (!room) return json({ error: "forbidden" }, 403);
     const rt = roomText(room, shop.unit || "");
@@ -507,6 +552,16 @@ Deno.serve(async (req: Request) => {
       const msg = lg === "ko" ? `[투숙객 음성] ${rt} ${text}` : `[투숙객 음성] ${rt} ${ko || "(번역 실패)"} · 원문(${lg}): ${text}`;
       const r = await ccSendFull(sb, code, "req", msg.slice(0, 600), room.id);
       return json({ ok: true, id: r.id, delivered: r.n });
+    }
+    if (action === "qr_ai_start") {   // 손님 AI(실시간 음성): 가게 비밀번호가 맞을 때만. 투숙객 응대 전용 통화로 시작
+      const ck = await checkAiPw(sb, code, body.pw);
+      if (ck === "off") return json({ error: "ai_off" }, 403);
+      if (ck === "locked") return json({ error: "locked" }, 429);
+      if (ck !== "ok") return json({ error: "pw" }, 403);
+      const resp = await startLive(sb, shop, code, "guest", room.id);
+      if (resp.status !== 200) return resp;
+      const j = await resp.json();
+      return json({ ...j, room: rt });
     }
     if (action === "qr_ai") {   // 손님 AI: 가게 비밀번호가 맞을 때만. 안내문(cc_settings.info) 범위에서 손님 언어로 답함
       const ck = await checkAiPw(sb, code, body.pw);
@@ -781,44 +836,7 @@ Deno.serve(async (req: Request) => {
     return json({ ok: true });
   }
 
-  if (action === "start") {
-    // 손님 번호 7일 지나면 지우기
-    await sb.from("cc_bookings").update({ phone: null }).eq("shop_code", code).not("phone", "is", null)
-      .lt("created_at", new Date(Date.now() - 7 * 86400_000).toISOString());
-    const since = new Date(Date.now() - 3600_000).toISOString();
-    const { count } = await sb.from("cc_calls").select("id", { count: "exact", head: true }).eq("shop_code", code).gte("started_at", since);
-    if ((count ?? 0) >= CALLS_PER_HOUR) return json({ error: "too_many" }, 429);
-    const key = Deno.env.get("GEMINI_API_KEY");
-    if (!key) return json({ error: "no_key" }, 500);
-
-    // 한 번 쓰는 짧은 토큰 발급 (v1beta 우선, 안 되면 v1alpha)
-    const now = Date.now();
-    const tb = JSON.stringify({ uses: 1, expireTime: new Date(now + 30 * 60000).toISOString(), newSessionExpireTime: new Date(now + 2 * 60000).toISOString() });
-    let token = "", ver = "", detail = "";
-    for (const v of ["v1beta", "v1alpha"]) {
-      const r = await fetch(`https://generativelanguage.googleapis.com/${v}/auth_tokens`, {
-        method: "POST", headers: { "Content-Type": "application/json", "x-goog-api-key": key }, body: tb,
-      });
-      const t = await r.text();
-      if (r.ok) {
-        try { const j = JSON.parse(t); token = j.name ?? ""; } catch { /* */ }
-        if (token) { ver = v; break; }
-      }
-      detail = `${v}:${r.status}:${t.slice(0, 200)}`;
-    }
-    if (!token) { console.error("token_failed", detail); return json({ error: "token", detail }, 502); }
-
-    const line = body.line === "guest" ? "guest" : "reserve";
-    const sess = crypto.randomUUID() + crypto.randomUUID();
-    const { data: call, error } = await sb.from("cc_calls").insert({ shop_code: code, line, sess_hash: await sha256hex(sess) }).select("id").single();
-    if (error) return json({ error: "db" }, 500);
-    const [{ data: st }, { data: rooms }] = await Promise.all([
-      sb.from("cc_settings").select("info").eq("shop_code", code).maybeSingle(),
-      sb.from("cc_rooms").select("name,cap_std,cap_max").eq("shop_code", code).eq("active", true).order("id"),
-    ]);
-    return json({ ok: true, token, ver, model: MODEL, callId: call.id, sess, name: shop.name, unit: shop.unit,
-      info: st?.info ?? "", rooms: rooms ?? [], today: kstToday() });
-  }
+  if (action === "start") return await startLive(sb, shop, code, body.line === "guest" ? "guest" : "reserve", null);
 
   if (action === "logs") {
     const [{ data: calls }, { data: bks }] = await Promise.all([
