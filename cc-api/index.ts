@@ -118,11 +118,11 @@ async function roleMap(sb: any, code: string): Promise<Record<string, string>> {
   return m;
 }
 async function pushStaff(sb: any, code: string, data: Record<string, string>, ttl = "90s",
-  only?: (role: string) => boolean): Promise<number> {
+  only?: (role: string) => boolean, toName?: string): Promise<number> {
   const sa = fcmAccount();
   const { data: ft } = await sb.from("fcm_tokens").select("token,name").eq("shop_code", code);
   const roles = only ? await roleMap(sb, code) : {};
-  const toks = (ft ?? []).filter((r: any) => !only || only(roles[r.name] ?? "guest")).map((r: any) => r.token as string);
+  const toks = (ft ?? []).filter((r: any) => !toName || r.name === toName).filter((r: any) => !only || only(roles[r.name] ?? "guest")).map((r: any) => r.token as string);
   if (!sa || !toks.length) return 0;
   let sent = 0;
   try {
@@ -139,12 +139,12 @@ async function pushStaff(sb: any, code: string, data: Record<string, string>, tt
   return sent;
 }
 // 직원 폰으로 보내는 문자. req(투숙객 요청) = 예약폰·투숙객폰 모두 확인할 때까지 울림, info(예약 성사·문의) = 예약폰만 한 번
-async function ccSendFull(sb: any, code: string, kind: "req" | "info", text: string, roomId?: number): Promise<{ id: string; n: number }> {
+async function ccSendFull(sb: any, code: string, kind: "req" | "info", text: string, roomId?: number, toName?: string): Promise<{ id: string; n: number }> {
   const id = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
   await sb.from("cc_msgs").insert(roomId ? { id, shop_code: code, kind, text, room_id: roomId } : { id, shop_code: code, kind, text });
   await broadcast(code, "cc", { id, kind });   // 카운터는 이 신호를 받으면 비밀번호로 목록을 새로 불러옴 (내용은 싣지 않음)
   const n = await pushStaff(sb, code, { type: kind === "req" ? "cc_req" : "cc_info", id, text, ts: String(Date.now()) },
-    kind === "req" ? "600s" : "3600s", kind === "req" ? () => true : (r) => r === "reserve");
+    kind === "req" ? "600s" : "3600s", kind === "req" ? () => true : (r) => r === "reserve", toName);
   return { id, n };
 }
 async function ccSend(sb: any, code: string, kind: "req" | "info", text: string): Promise<number> {
@@ -307,7 +307,7 @@ const QR_DEFAULTS = [
 ];
 const QR_LANGS = ["ko", "en", "ja", "zh"];
 // 등록된 카운터 기기가 비밀번호 없이 할 수 있는 일 (보기 + 채팅 답장). 수정·QR 관리·입금 확인은 비밀번호
-const DEV_OK = new Set(["cc_phones", "cc_log", "cc_holds", "cc_payget", "cc_chat_list", "cc_chat_get", "cc_chat_send", "cc_translate", "cc_aipw_get"]);
+const DEV_OK = new Set(["cc_phones", "cc_log", "cc_holds", "cc_payget", "cc_chat_list", "cc_chat_get", "cc_chat_send", "cc_translate", "cc_aipw_get", "cc_say"]);
 // QR 요청 횟수 제한 없음 (사장 결정). 악용 시 카운터에서 객실 QR 끄기/바꾸기로 차단
 function newToken(): string { return crypto.randomUUID().replace(/-/g, "").slice(0, 16); }
 async function ensureQrItems(sb: any, code: string) {
@@ -608,6 +608,12 @@ Deno.serve(async (req: Request) => {
   if (action === "cc_devrevokeall") {
     await sb.from("cc_devices").delete().eq("shop_code", code);
     return json({ ok: true });
+  }
+  if (action === "cc_say") {   // 카운터 → 지정한 직원 한 명(이름)에게 음성 문자 (알림 울림)
+    const text = str(body.text, 120), to = str(body.to, 12);
+    if (!text || !to) return json({ error: "bad" }, 400);
+    const r = await ccSendFull(sb, code, "req", `[카운터→${to}] ${text}`, undefined, to);
+    return json({ ok: true, id: r.id, delivered: r.n });
   }
   if (action === "cc_translate") {   // 카운터 통역: 외국인 손님 ↔ 직원
     const text = str(body.text, 300), to = str(body.to, 5);
