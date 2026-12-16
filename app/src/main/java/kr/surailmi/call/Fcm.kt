@@ -99,6 +99,7 @@ object Fcm {
                 .put("by", name).put("cid", Prefs.token(app)).put("table", table)
                 .put("unit", unit).put("custom", custom)
         ) ?: return null
+        CcAlarmService.stopCall(app, id)   // 내가 눌렀으니 이 폰 알람도 끔
         return if (r.optBoolean("won", false)) "" else r.optString("by", "직원").ifEmpty { "직원" }
     }
 }
@@ -160,6 +161,18 @@ class HeyBellFcm : FirebaseMessagingService() {
                 .putExtra("ko", d["ko"] ?: "")
             else -> return
         }
+        if (type == "call" && Prefs.code(this) in Config.LOUD_SHOPS) {   // 프리메라: 확인할 때까지 소리·진동
+            val tb = (d["table"] ?: "0").toIntOrNull() ?: 0
+            val label = d["lbl"].orEmpty().ifEmpty { if (tb > 0) "$tb${d["unit"] ?: ""}" else "" }
+            val txt = (label + " " + (d["text"] ?: "")).trim().ifEmpty { Config.CALL_TEXT }
+            try {
+                ContextCompat.startForegroundService(this, Intent(this, CcAlarmService::class.java)
+                    .setAction(CcAlarmService.START).putExtra("id", "call:" + (d["id"] ?: ""))
+                    .putExtra("text", txt).putExtra("table", tb).putExtra("unit", d["unit"] ?: "")
+                    .putExtra("custom", d["custom"] == "1"))
+            } catch (e: Exception) {}
+        }
+        if (type == "ack") CcAlarmService.stopCall(this, d["id"] ?: "")
         try {
             ContextCompat.startForegroundService(this, i)
         } catch (e: Exception) {

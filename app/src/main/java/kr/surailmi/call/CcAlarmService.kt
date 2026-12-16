@@ -25,6 +25,12 @@ class CcAlarmService : Service() {
         const val STOP = "kr.surailmi.call.CC_STOP"
         private const val FG_ID = 77
         private const val MAX_MS = 10 * 60 * 1000L
+        /** 호출(헤이콜) 알람의 "제가 갈게요"에 필요한 값: 알람 id -> (테이블, 단위, 직접입력 여부) */
+        val callMeta = java.util.concurrent.ConcurrentHashMap<String, Triple<Int, String, Boolean>>()
+        fun stopCall(c: android.content.Context, realId: String) {
+            if (realId.isEmpty()) return
+            try { c.startService(Intent(c, CcAlarmService::class.java).setAction(STOP).putExtra("id", "call:$realId")) } catch (e: Exception) {}
+        }
     }
 
     private val pending = LinkedHashMap<String, String>()   // id -> 문자
@@ -41,6 +47,7 @@ class CcAlarmService : Service() {
         when (intent?.action) {
             START -> {
                 pending[id] = intent.getStringExtra("text") ?: ""
+                if (id.startsWith("call:")) callMeta[id] = Triple(intent.getIntExtra("table", 0), intent.getStringExtra("unit") ?: "", intent.getBooleanExtra("custom", false))
                 foreground()
                 ring()
                 handler.removeCallbacks(timeout)
@@ -48,6 +55,7 @@ class CcAlarmService : Service() {
             }
             STOP -> {
                 val text = pending.remove(id)
+                callMeta.remove(id)
                 val by = intent.getStringExtra("by") ?: ""
                 if (text != null || by.isNotEmpty()) done(id, text ?: "", by)
                 if (pending.isEmpty()) finish() else foreground()
@@ -67,7 +75,7 @@ class CcAlarmService : Service() {
         )
         val n = NotificationCompat.Builder(this, CcNotes.CH_REQ)
             .setSmallIcon(R.drawable.ic_stat)
-            .setContentTitle("투숙객 요청$more")
+            .setContentTitle((if (id.startsWith("call:")) "호출" else "투숙객 요청") + more)
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setPriority(NotificationCompat.PRIORITY_MAX)
@@ -119,7 +127,7 @@ class CcAlarmService : Service() {
 
     /** 확인된 요청은 조용한 알림으로 남겨 둠 (누가 확인했는지 표시) */
     private fun done(id: String, text: String, by: String) {
-        if (text.isEmpty()) return
+        if (text.isEmpty() || id.startsWith("call:")) return
         val n = NotificationCompat.Builder(this, CcNotes.CH_INFO)
             .setSmallIcon(R.drawable.ic_stat)
             .setContentTitle(if (by.isNotEmpty()) "$by 님 확인" else "확인됨")
