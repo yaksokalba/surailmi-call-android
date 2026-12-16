@@ -80,6 +80,32 @@ r = await call({ action: "qr_chat_poll", t: t1, after: 0 }); assert.ok(!r.d.msgs
 DB.cc_chat.find((x) => x.id === c1).created_at = new Date(Date.now() - 8 * 86400e3).toISOString();
 await call({ action: "cc_chat_list", admin: "pw1234pw" }); assert.ok(!DB.cc_chat.find((x) => x.id === c1), "7일 지난 대화 삭제");
 
+
+// 채팅 → 헤이콜 폰 알람(cc_msgs req) , 손님 화면 '이전 요청'에는 안 섞임
+assert.ok(DB.cc_msgs.find((x) => x.text.startsWith("[채팅] 302호 · How much is a beer?") && x.kind === "req" && x.room_id === undefined), "채팅이 헤이콜 알람으로 감");
+r = await call({ action: "qr_info", t: t1 }); assert.ok(!r.d.last || !r.d.last.text.startsWith("[채팅]"), "채팅이 이전 요청에 섞이지 않음");
+
+// 기기 등록: 비밀번호 1번 → 보기·답장은 비밀번호 없이, 수정은 비밀번호
+r = await call({ action: "cc_devlogin", admin: "틀림" }); assert.equal(r.s, 403);
+r = await call({ action: "cc_devlogin", admin: "pw1234pw" }); assert.equal(r.s, 200); const dev = r.d.dev; assert.ok(dev.length >= 64);
+r = await call({ action: "cc_log", dev }); assert.equal(r.s, 200);
+r = await call({ action: "cc_chat_list", dev }); assert.equal(r.s, 200);
+r = await call({ action: "cc_chat_send", dev, room_id: 1, text: "기기 답장" }); assert.equal(r.s, 200);
+r = await call({ action: "cc_setrole", dev, name: "x", role: "guest" }); assert.equal(r.s, 403, "수정은 비밀번호 필요");
+r = await call({ action: "cc_qr_get", dev }); assert.equal(r.s, 403, "QR 관리는 비밀번호 필요");
+r = await call({ action: "pay", dev, bookingId: "x" }); assert.equal(r.s, 403, "입금 확인은 비밀번호 필요");
+r = await call({ action: "cc_log", dev: "x".repeat(64) }); assert.equal(r.s, 403); assert.equal(r.d.error, "device");
+for (let i = 0; i < 8; i++) await call({ action: "cc_log", dev: "y".repeat(64) });
+assert.ok(!DB.shops[0].admin_locked_until, "틀린 기기 열쇠는 비밀번호 잠금에 안 셈");
+r = await call({ action: "cc_log" }); assert.equal(r.s, 403); assert.ok(!DB.shops[0].admin_locked_until && !DB.shops[0].admin_fails, "비밀번호 안 보낸 요청은 횟수에 안 셈");
+r = await call({ action: "cc_log", dev, admin: undefined }); assert.equal(r.s, 200);
+r = await call({ action: "cc_devout", dev }); assert.equal(r.s, 200);
+r = await call({ action: "cc_log", dev }); assert.equal(r.s, 403, "해제된 기기");
+r = await call({ action: "cc_devlogin", admin: "pw1234pw" }); const dev2 = r.d.dev;
+r = await call({ action: "cc_devrevokeall", dev: dev2 }); assert.equal(r.s, 403, "전체 해제는 비밀번호");
+r = await call({ action: "cc_devrevokeall", admin: "pw1234pw" }); assert.equal(r.s, 200);
+r = await call({ action: "cc_log", dev: dev2 }); assert.equal(r.s, 403);
+
 // 관리자: 항목 추가/삭제, 객실 끄기·열쇠 교체
 r = await call({ action: "cc_qr_items_save", admin: "pw1234pw", items: [{ key: "towel", kind: "qty", max_qty: 3, name_ko: "수건" }, { name_ko: "생수", kind: "qty", max_qty: 5, name_en: "Water" }] }); assert.equal(r.s, 200);
 r = await call({ action: "cc_qr_get", admin: "pw1234pw" }); const custom = r.d.items.find((x) => x.name_ko === "생수"); assert.ok(/^c[a-z0-9]+$/.test(custom.key));

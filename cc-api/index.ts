@@ -285,6 +285,8 @@ const QR_DEFAULTS = [
   { key: "repair", kind: "one", max_qty: 1, name_ko: "시설 고장·수리", name_en: "Something is broken", name_ja: "故障・修理", name_zh: "设施故障/报修" },
 ];
 const QR_LANGS = ["ko", "en", "ja", "zh"];
+// 등록된 카운터 기기가 비밀번호 없이 할 수 있는 일 (보기 + 채팅 답장). 수정·QR 관리·입금 확인은 비밀번호
+const DEV_OK = new Set(["cc_phones", "cc_log", "cc_holds", "cc_payget", "cc_chat_list", "cc_chat_get", "cc_chat_send"]);
 // QR 요청 횟수 제한 없음 (사장 결정). 악용 시 카운터에서 객실 QR 끄기/바꾸기로 차단
 function newToken(): string { return crypto.randomUUID().replace(/-/g, "").slice(0, 16); }
 async function ensureQrItems(sb: any, code: string) {
@@ -464,11 +466,13 @@ Deno.serve(async (req: Request) => {
     const room = await qrRoom(sb, code, body.t);
     if (!room) return json({ error: "forbidden" }, 403);
     const rt = roomText(room, shop.unit || "");
-    if (action === "qr_chat_send") {   // 손님 → 직원 (카운터 화면에만 알림, 헤이콜 폰은 울리지 않음)
+    if (action === "qr_chat_send") {   // 손님 → 직원 (카운터 팝업 + 헤이콜 폰 알람)
       const text = str(body.text, 300); if (!text) return json({ error: "empty" }, 400);
       const lg = QR_LANGS.includes(str(body.lang, 5).toLowerCase()) ? str(body.lang, 5).toLowerCase() : "en";
       const { data: row } = await sb.from("cc_chat").insert({ shop_code: code, room_id: room.id, who: "guest", text, lang: lg }).select("id").single();
-      await broadcast(code, "cc_chat", { room_id: room.id });   // 내용은 싣지 않음. 카운터가 비밀번호로 새로 불러옴
+      await broadcast(code, "cc_chat", { room_id: room.id });   // 내용은 싣지 않음. 카운터가 새로 불러옴
+      // 헤이콜 폰(예약폰·투숙객폰)도 확인을 누를 때까지 소리·진동. 방 번호를 싣지 않아 손님 화면의 '이전 요청'에는 섞이지 않음
+      await ccSendFull(sb, code, "req", `[채팅] ${rt} · ${text.slice(0, 80)}`);
       return json({ ok: true, id: row?.id ?? 0 });
     }
     if (action === "qr_chat_poll") {   // 이 객실의 최근 12시간 대화만 (앞 손님 대화가 다음 손님에게 보이지 않게)
@@ -515,15 +519,40 @@ Deno.serve(async (req: Request) => {
     return json({ ok: true, id: r.id, delivered: r.n });
   }
 
+  // ---- 등록된 카운터 기기: 보기·채팅 답장은 비밀번호 없이, 수정은 관리자 비밀번호
+  const devHash = async () => await sha256hex(String(body.dev ?? "").slice(0, 80));
+  if (action === "cc_devout") {   // 이 기기 등록 해제
+    if (typeof body.dev === "string" && body.dev.length >= 32) await sb.from("cc_devices").delete().eq("shop_code", code).eq("token_hash", await devHash());
+    return json({ ok: true });
+  }
+  let devOk = false;
+  if (DEV_OK.has(action) && typeof body.dev === "string" && body.dev.length >= 32) {
+    const { data: dv } = await sb.from("cc_devices").select("id").eq("shop_code", code).eq("token_hash", await devHash()).maybeSingle();
+    if (dv) devOk = true;
+    else if (!body.admin) return json({ error: "device" }, 403);   // 해제된 기기: 비밀번호 실패로 세지 않음
+  }
   // ---- 여기부터는 관리자 비밀번호 필요 (전화 중계 서버는 통화 시작(start)에 한해 비밀 열쇠 CC_BRIDGE_KEY 로 대신 확인)
   const bridgeKey = Deno.env.get("CC_BRIDGE_KEY") ?? "";
   const viaBridge = action === "start" && bridgeKey.length >= 16 && typeof body.bridge_key === "string" && safeEq(body.bridge_key, bridgeKey);
-  if (!viaBridge) {
+  if (!viaBridge && !devOk) {
+    if (!body.admin) return json({ error: "admin" }, 403);   // 비밀번호를 아예 안 보낸 요청은 잠금 횟수에 넣지 않음
     const ck = await checkAdmin(sb, shop, body.admin);
     if (ck === "locked") return json({ error: "locked" }, 429);
     if (ck !== "ok") return json({ error: "admin" }, 403);
   }
 
+  if (action === "cc_devlogin") {   // 비밀번호 확인 뒤 이 기기에 열쇠를 줌
+    const tok = crypto.randomUUID().replace(/-/g, "") + crypto.randomUUID().replace(/-/g, "");
+    const { data: olds } = await sb.from("cc_devices").select("id").eq("shop_code", code).order("id", { ascending: false }).limit(30);
+    const drop = (olds ?? []).slice(19).map((r: any) => r.id);
+    if (drop.length) await sb.from("cc_devices").delete().in("id", drop);   // 기기는 가게당 20대까지
+    await sb.from("cc_devices").insert({ shop_code: code, token_hash: await sha256hex(tok) });
+    return json({ ok: true, dev: tok });
+  }
+  if (action === "cc_devrevokeall") {
+    await sb.from("cc_devices").delete().eq("shop_code", code);
+    return json({ ok: true });
+  }
   if (action === "cc_phones") {
     const [{ data: ft }, roles] = await Promise.all([
       sb.from("fcm_tokens").select("name").eq("shop_code", code), roleMap(sb, code)]);
