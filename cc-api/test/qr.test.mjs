@@ -94,7 +94,15 @@ await call({ action: "cc_chat_list", admin: "pw1234pw" }); assert.ok(!DB.cc_chat
 
 
 // 채팅은 카운터만 알림: 헤이콜 폰 알람(cc_msgs)은 만들지 않음
-assert.ok(!DB.cc_msgs.find((x) => x.text.startsWith("[채팅]")), "채팅은 헤이콜 폰으로 가지 않음");
+{
+  const cm = DB.cc_msgs.find((x) => x.text.startsWith("[채팅] 302호 · How much is a beer?"));
+  assert.ok(cm && cm.kind === "req" && cm.room_id === undefined, "카운터폰 알람 기록(방 번호 없이)");
+  r = await call({ action: "cc_setrole", admin: "pw1234pw", name: "카운터", role: "counter" }); assert.equal(r.s, 200);
+  assert.equal(DB.cc_roles.find((x) => x.name === "카운터").role, "counter");
+  r = await call({ action: "cc_chat_get", admin: "pw1234pw", room_id: 1 });
+  assert.ok(DB.cc_msgs.filter((x) => x.text.startsWith("[채팅] 302호")).every((x) => x.acked_by === "카운터"), "대화를 열면 카운터폰 알람 해제");
+  assert.ok(!DB.cc_msgs.find((x) => x.text.startsWith("[채팅] 객실2") && x.acked_by), "다른 객실 알람은 그대로");
+}
 r = await call({ action: "qr_info", t: t1 }); assert.ok(!r.d.last || !r.d.last.text.startsWith("[채팅]"), "채팅이 이전 요청에 섞이지 않음");
 
 // 기기 등록: 비밀번호 1번 → 보기·답장은 비밀번호 없이, 수정은 비밀번호

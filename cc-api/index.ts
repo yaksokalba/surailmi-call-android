@@ -471,6 +471,10 @@ Deno.serve(async (req: Request) => {
       const lg = QR_LANGS.includes(str(body.lang, 5).toLowerCase()) ? str(body.lang, 5).toLowerCase() : "en";
       const { data: row } = await sb.from("cc_chat").insert({ shop_code: code, room_id: room.id, who: "guest", text, lang: lg }).select("id").single();
       await broadcast(code, "cc_chat", { room_id: room.id });   // 내용은 싣지 않음. 카운터가 새로 불러옴
+      // 카운터폰(헤이콜 앱, 역할=카운터폰)도 앱이 꺼져 있어도 확인할 때까지 소리·진동. 방 번호를 싣지 않아 손님 화면 '이전 요청'에는 안 섞임
+      const mid = crypto.randomUUID().replace(/-/g, "").slice(0, 16), mtext = `[채팅] ${rt} · ${text.slice(0, 80)}`;
+      await sb.from("cc_msgs").insert({ id: mid, shop_code: code, kind: "req", text: mtext });
+      await pushStaff(sb, code, { type: "cc_req", id: mid, text: mtext, ts: String(Date.now()) }, "600s", (r) => r === "counter");
       return json({ ok: true, id: row?.id ?? 0 });
     }
     if (action === "qr_chat_poll") {   // 이 객실의 최근 12시간 대화만 (앞 손님 대화가 다음 손님에게 보이지 않게)
@@ -563,7 +567,7 @@ Deno.serve(async (req: Request) => {
     return json({ ok: true, phones: Object.keys(cnt).sort().map((n) => ({ name: n, count: cnt[n], role: roles[n] ?? "" })) });
   }
   if (action === "cc_setrole") {
-    const name = str(body.name, 12), role = body.role === "reserve" ? "reserve" : body.role === "guest" ? "guest" : "";
+    const name = str(body.name, 12), role = body.role === "reserve" ? "reserve" : body.role === "guest" ? "guest" : body.role === "counter" ? "counter" : "";
     if (!name || !role) return json({ error: "bad" }, 400);
     await sb.from("cc_roles").upsert({ shop_code: code, name, role, updated_at: new Date().toISOString() });
     return json({ ok: true });
@@ -616,7 +620,16 @@ Deno.serve(async (req: Request) => {
   }
   if (action === "cc_chat_get") {
     const rid = int(body.room_id, 1, 1e12, 0); if (!rid) return json({ error: "bad" }, 400);
-    // 카운터가 대화를 열어 보면 손님 글은 '읽음'
+    // 카운터가 대화를 열어 보면 손님 글은 '읽음' + 카운터폰 알람 끄기
+    const { data: rmr } = await sb.from("cc_rooms").select("id,name,label").eq("id", rid).eq("shop_code", code).maybeSingle();
+    if (rmr) {
+      const pre = `[채팅] ${roomText(rmr, shop.unit || "")} · `;
+      const { data: pend } = await sb.from("cc_msgs").select("id,text").eq("shop_code", code).eq("kind", "req").is("acked_by", null).gt("created_at", new Date(Date.now() - 15 * 60000).toISOString());
+      for (const pm of (pend ?? []).filter((x: any) => String(x.text).startsWith(pre))) {
+        await sb.from("cc_msgs").update({ acked_by: "카운터", acked_at: new Date().toISOString() }).eq("id", pm.id);
+        await pushStaff(sb, code, { type: "cc_ack", id: pm.id, by: "카운터" }, "600s", (r) => r === "counter");
+      }
+    }
     await sb.from("cc_chat").update({ read_at: new Date().toISOString() }).eq("shop_code", code).eq("room_id", rid).eq("who", "guest").is("read_at", null);
     const { data } = await sb.from("cc_chat").select("id,who,text,lang,created_at").eq("shop_code", code).eq("room_id", rid)
       .gt("id", int(body.after, 0, 1e15, 0)).order("id", { ascending: true }).limit(200);
