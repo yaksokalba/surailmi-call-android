@@ -139,12 +139,16 @@ async function pushStaff(sb: any, code: string, data: Record<string, string>, tt
   return sent;
 }
 // 직원 폰으로 보내는 문자. req(투숙객 요청) = 예약폰·투숙객폰 모두 확인할 때까지 울림, info(예약 성사·문의) = 예약폰만 한 번
-async function ccSend(sb: any, code: string, kind: "req" | "info", text: string): Promise<number> {
+async function ccSendFull(sb: any, code: string, kind: "req" | "info", text: string, roomId?: number): Promise<{ id: string; n: number }> {
   const id = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
-  await sb.from("cc_msgs").insert({ id, shop_code: code, kind, text });
+  await sb.from("cc_msgs").insert(roomId ? { id, shop_code: code, kind, text, room_id: roomId } : { id, shop_code: code, kind, text });
   await broadcast(code, "cc", { id, kind });   // 카운터는 이 신호를 받으면 비밀번호로 목록을 새로 불러옴 (내용은 싣지 않음)
-  return await pushStaff(sb, code, { type: kind === "req" ? "cc_req" : "cc_info", id, text, ts: String(Date.now()) },
+  const n = await pushStaff(sb, code, { type: kind === "req" ? "cc_req" : "cc_info", id, text, ts: String(Date.now()) },
     kind === "req" ? "600s" : "3600s", kind === "req" ? () => true : (r) => r === "reserve");
+  return { id, n };
+}
+async function ccSend(sb: any, code: string, kind: "req" | "info", text: string): Promise<number> {
+  return (await ccSendFull(sb, code, kind, text)).n;
 }
 async function notifyOnce(sb: any, code: string, text: string): Promise<number> {
   return await ccSend(sb, code, "info", text);
@@ -267,6 +271,39 @@ const SMS_SENDERS: Record<string, (sb: any, code: string, bookingId: string, to:
 async function getSmsSender(sb: any, code: string) {
   const { data } = await sb.from("cc_settings").select("sms").eq("shop_code", code).maybeSingle();
   return SMS_SENDERS[data?.sms ?? "phone"] ?? SMS_SENDERS.phone;
+}
+
+// ---------------------------------------------------------------- 객실 QR 손님 요청 (AI 없이 버튼으로)
+// kind: qty = 수량(+/−) 선택, one = 누르기만(청소·수리 등). 이름은 4개 언어로 미리 번역해 둠 (비용 0원)
+const QR_DEFAULTS = [
+  { key: "towel", kind: "qty", max_qty: 6, name_ko: "수건", name_en: "Towels", name_ja: "タオル", name_zh: "毛巾" },
+  { key: "blanket", kind: "qty", max_qty: 4, name_ko: "이불", name_en: "Blankets", name_ja: "布団", name_zh: "被子" },
+  { key: "pillow", kind: "qty", max_qty: 4, name_ko: "베개", name_en: "Pillows", name_ja: "枕", name_zh: "枕头" },
+  { key: "amenity", kind: "qty", max_qty: 4, name_ko: "어메니티(세면도구)", name_en: "Amenities (toiletries)", name_ja: "アメニティ", name_zh: "洗漱用品" },
+  { key: "bbq", kind: "one", max_qty: 1, name_ko: "바베큐 세트", name_en: "BBQ set", name_ja: "バーベキューセット", name_zh: "烧烤套装" },
+  { key: "cleaning", kind: "one", max_qty: 1, name_ko: "청소", name_en: "Room cleaning", name_ja: "清掃", name_zh: "清洁" },
+  { key: "repair", kind: "one", max_qty: 1, name_ko: "시설 고장·수리", name_en: "Something is broken", name_ja: "故障・修理", name_zh: "设施故障/报修" },
+];
+const QR_LANGS = ["ko", "en", "ja", "zh"];
+const QR_PER_10MIN = 3;          // 객실당 10분에 3번까지
+const QR_PER_HOUR_SHOP = 200;    // 가게 전체 시간당 한도
+function newToken(): string { return crypto.randomUUID().replace(/-/g, "").slice(0, 16); }
+async function ensureQrItems(sb: any, code: string) {
+  const { count } = await sb.from("cc_qr_items").select("id", { count: "exact", head: true }).eq("shop_code", code);
+  if ((count ?? 0) > 0) return;
+  await sb.from("cc_qr_items").upsert(QR_DEFAULTS.map((d, i) => ({ ...d, shop_code: code, active: true, sort: i })),
+    { onConflict: "shop_code,key", ignoreDuplicates: true });
+}
+function roomText(room: any, unit: string): string {
+  const lb = String(room.label ?? "").trim();
+  return lb ? lb + (/^\d+$/.test(lb) ? (unit || "") : "") : String(room.name ?? "");
+}
+async function qrRoom(sb: any, code: string, t: unknown) {
+  const tok = typeof t === "string" ? t.replace(/[^a-z0-9]/gi, "").slice(0, 40) : "";
+  if (tok.length < 12) return null;
+  const { data } = await sb.from("cc_rooms").select("id,name,label,active,qr_on,qr_token")
+    .eq("shop_code", code).eq("qr_token", tok).maybeSingle();
+  return data && data.active && data.qr_on ? data : null;
 }
 
 // ---------------------------------------------------------------- 진입점
@@ -423,6 +460,54 @@ Deno.serve(async (req: Request) => {
     return json({ ok: true, won: false, by: m?.acked_by ?? "" });
   }
 
+  // ---- 객실 QR 손님 페이지: 객실 QR 열쇠(qr_token)로만 확인 (관리자 비밀번호 아님)
+  if (action === "qr_info" || action === "qr_request" || action === "qr_status") {
+    const room = await qrRoom(sb, code, body.t);
+    if (!room) return json({ error: "forbidden" }, 403);
+    const rt = roomText(room, shop.unit || "");
+    if (action === "qr_info") {
+      await ensureQrItems(sb, code);
+      const { data: items } = await sb.from("cc_qr_items").select("key,kind,max_qty,name_ko,name_en,name_ja,name_zh")
+        .eq("shop_code", code).eq("active", true).order("sort").order("id");
+      const { data: last } = await sb.from("cc_msgs").select("id,text,created_at,acked_by")
+        .eq("room_id", room.id).gt("created_at", new Date(Date.now() - 3 * 3600_000).toISOString())
+        .order("created_at", { ascending: false }).limit(1);
+      return json({ ok: true, shop: shop.name, room: rt,
+        items: (items ?? []).map((i: any) => ({ key: i.key, kind: i.kind, max: i.max_qty,
+          n: { ko: i.name_ko, en: i.name_en || "", ja: i.name_ja || "", zh: i.name_zh || "" } })),
+        last: last && last[0] ? { id: last[0].id, text: last[0].text, at: last[0].created_at, by: last[0].acked_by ?? "" } : null });
+    }
+    if (action === "qr_status") {
+      const id = str(body.id, 40);
+      const { data: m } = await sb.from("cc_msgs").select("acked_by,acked_at").eq("id", id).eq("room_id", room.id).maybeSingle();
+      if (!m) return json({ ok: true, found: false });
+      return json({ ok: true, found: true, acked: !!m.acked_by, by: m.acked_by ?? "" });
+    }
+    // qr_request
+    const lang = QR_LANGS.includes(str(body.lang, 5).toLowerCase()) ? str(body.lang, 5).toLowerCase() : "en";
+    const memo = str(body.memo, 120);
+    const picks = Array.isArray(body.items) ? body.items.slice(0, 20) : [];
+    const { data: defs } = await sb.from("cc_qr_items").select("key,kind,max_qty,name_ko").eq("shop_code", code).eq("active", true);
+    const byKey: Record<string, any> = {}; for (const d of defs ?? []) byKey[d.key] = d;
+    const parts: string[] = [];
+    for (const p of picks) {
+      const d = byKey[str(p?.key, 20)]; if (!d) continue;
+      if (d.kind === "one") parts.push(d.name_ko);
+      else { const q = Math.min(d.max_qty, int(p?.qty, 1, 1000, 0)); if (q) parts.push(`${d.name_ko} ${q}개`); }
+    }
+    if (!parts.length && !memo) return json({ error: "empty" }, 400);
+    const { count: rc } = await sb.from("cc_msgs").select("id", { count: "exact", head: true })
+      .eq("room_id", room.id).gte("created_at", new Date(Date.now() - 10 * 60000).toISOString());
+    if ((rc ?? 0) >= QR_PER_10MIN) return json({ error: "too_many" }, 429);
+    const { count: sc } = await sb.from("cc_msgs").select("id", { count: "exact", head: true })
+      .eq("shop_code", code).not("room_id", "is", null).gte("created_at", new Date(Date.now() - 3600_000).toISOString());
+    if ((sc ?? 0) >= QR_PER_HOUR_SHOP) return json({ error: "too_many" }, 429);
+    const tag = lang === "ko" ? "" : ` [${lang.toUpperCase()}]`;
+    const text = `[투숙객 요청] ${rt} ${parts.join(", ")}${memo ? (parts.length ? " · " : "") + "메모: " + memo : ""}${tag}`;
+    const r = await ccSendFull(sb, code, "req", text, room.id);
+    return json({ ok: true, id: r.id, delivered: r.n });
+  }
+
   // ---- 여기부터는 관리자 비밀번호 필요 (전화 중계 서버는 통화 시작(start)에 한해 비밀 열쇠 CC_BRIDGE_KEY 로 대신 확인)
   const bridgeKey = Deno.env.get("CC_BRIDGE_KEY") ?? "";
   const viaBridge = action === "start" && bridgeKey.length >= 16 && typeof body.bridge_key === "string" && safeEq(body.bridge_key, bridgeKey);
@@ -474,6 +559,44 @@ Deno.serve(async (req: Request) => {
       for (const m of sm ?? []) smsBy[m.booking_id] = m.status === "failed" ? "failed" : m.status;
     }
     return json({ ok: true, holds: (data ?? []).map((h: any) => ({ ...h, sms: smsBy[h.id] ?? "" })) });
+  }
+
+  if (action === "cc_qr_get") {
+    await ensureQrItems(sb, code);
+    const { data: rooms } = await sb.from("cc_rooms").select("id,name,label,active,qr_token,qr_on").eq("shop_code", code).order("id");
+    for (const r of rooms ?? []) if (r.active && !r.qr_token) {
+      r.qr_token = newToken();
+      await sb.from("cc_rooms").update({ qr_token: r.qr_token }).eq("id", r.id).eq("shop_code", code);
+    }
+    const { data: items } = await sb.from("cc_qr_items").select("key,kind,max_qty,name_ko,name_en,name_ja,name_zh,active,sort")
+      .eq("shop_code", code).order("sort").order("id");
+    return json({ ok: true, unit: shop.unit || "", items: items ?? [],
+      rooms: (rooms ?? []).filter((r: any) => r.active).map((r: any) => ({ id: r.id, name: r.name, label: r.label, token: r.qr_token, on: r.qr_on, text: roomText(r, shop.unit || "") })) });
+  }
+  if (action === "cc_qr_items_save") {
+    const list = Array.isArray(body.items) ? body.items.slice(0, 30) : [];
+    let sort = 0;
+    for (const it of list) {
+      const name_ko = str(it?.name_ko, 30); if (!name_ko) continue;
+      const key = /^[a-z0-9]{3,12}$/.test(String(it?.key ?? "")) ? String(it.key) : "c" + newToken().slice(0, 8);
+      const kind = it?.kind === "one" ? "one" : "qty";
+      await sb.from("cc_qr_items").upsert({
+        shop_code: code, key, kind, max_qty: kind === "one" ? 1 : int(it?.max_qty, 1, 20, 4), name_ko,
+        name_en: str(it?.name_en, 40) || null, name_ja: str(it?.name_ja, 40) || null, name_zh: str(it?.name_zh, 40) || null,
+        active: it?.active !== false, sort: sort++,
+      }, { onConflict: "shop_code,key" });
+    }
+    const del = Array.isArray(body.remove) ? body.remove.slice(0, 30).map((k: unknown) => String(k)).filter((k: string) => /^c[a-z0-9]{3,12}$/.test(k)) : [];
+    if (del.length) await sb.from("cc_qr_items").delete().eq("shop_code", code).in("key", del);
+    return json({ ok: true });
+  }
+  if (action === "cc_qr_room") {
+    const rid = int(body.room_id, 1, 1e12, 0), op = str(body.op, 8);
+    if (!rid) return json({ error: "bad" }, 400);
+    if (op === "on" || op === "off") await sb.from("cc_rooms").update({ qr_on: op === "on" }).eq("id", rid).eq("shop_code", code);
+    else if (op === "rotate") await sb.from("cc_rooms").update({ qr_token: newToken() }).eq("id", rid).eq("shop_code", code);
+    else return json({ error: "bad" }, 400);
+    return json({ ok: true });
   }
 
   if (action === "config") {
