@@ -482,7 +482,12 @@ Deno.serve(async (req: Request) => {
         .eq("id", bid).eq("shop_code", code).maybeSingle();
       const { data: st } = await sb.from("cc_settings").select("pay_bank,pay_account,pay_holder,pay_note").eq("shop_code", code).maybeSingle();
       const phone = str(a.phone, 20).replace(/[^0-9+]/g, "") || bk?.phone || "";
+      const nm = str(a.guest_name, 30);
+      if (bk && nm && nm !== bk.guest_name) { await sb.from("cc_bookings").update({ guest_name: nm }).eq("id", bk.id); (bk as any).guest_name = nm; }
       if (!bk || bk.status !== "hold") result = { ok: false, reason: "no_hold" };
+      else if (!bk.guest_name && a.method !== "card") {
+        result = { ok: false, reason: "no_name", note: "계좌 안내 문자를 보내기 전에 입금자명으로 쓸 손님 성함을 물어보고, guest_name 인자에 넣어 같은 도구를 다시 호출." };
+      }
       else if (a.method === "card") {
         result = { ok: false, reason: "card_not_ready", note: "카드결제 링크는 아직 준비 중. 계좌이체 문자로 안내할 것." };
       } else if (!st?.pay_account || !st?.pay_bank) {
@@ -523,14 +528,17 @@ Deno.serve(async (req: Request) => {
       const { data: cs } = await sb.from("cc_settings").select("connect_from,connect_to,connect_number").eq("shop_code", code).maybeSingle();
       const from = cs?.connect_from || "09:00", to = cs?.connect_to || "21:00";
       if (!inWindow(from, to)) {
+        const why0 = str(a.reason, 200);
+        await sb.from("cc_calls").update({ result: "callback", summary: `담당자 연결 요청(운영시간 밖): ${why0}`, needs_callback: true }).eq("id", call.id);
+        await notifyOnce(sb, code, `[새 상담 도착] 회신 필요(운영시간 밖 연결 요청) · 카운터 '상담 기록'에서 확인하세요`);
         result = { ok: false, reason: "after_hours", from, to,
-          note: `담당자 통화 연결은 ${from}~${to}에만 가능하다. 지금은 연결할 수 없다고 정중히 안내하고, 이름·연락처·용건을 받아 report_call(needs_callback=true)로 남기면 담당자가 확인 후 연락한다고 안내.` };
+          note: `담당자 통화 연결은 ${from}~${to}에만 가능하다. 지금은 연결할 수 없다고 정중히 안내하고, 요청은 상담 기록에 남겼으니 담당자가 확인 후 연락한다고 안내. 이름·연락처는 묻지 않는다.` };
       } else {
         const why = str(a.reason, 200);
         const r = await ccSendFull(sb, code, "req", `[통화 연결 요청] ${why || "손님이 담당자 통화를 원함"}`, undefined, undefined, true);
         await sb.from("cc_calls").update({ result: "callback", summary: `담당자 연결 요청: ${why}`, needs_callback: true }).eq("id", call.id);
         result = { ok: true, mode: "callback_request", delivered_to_reserve_phones: r.n,
-          note: "전화 바로 연결 기능은 아직 준비 중이다. 담당자(예약폰)에게 연결 요청을 보냈으니 곧 전화드린다고 안내하고, 손님 성함과 회신 번호를 확인한 뒤 report_call(needs_callback=true)을 호출." };
+          note: "전화 바로 연결 기능은 아직 준비 중이다. 담당자(예약폰)에게 연결 요청을 보냈으니 곧 전화드린다고 안내하고 인사로 마무리. 이름·연락처는 묻지 않는다." };
       }
     } else if (name === "report_call") {
       const res = ["booked", "inquiry", "not_available", "callback", "other"].includes(a.result) ? a.result : "other";
