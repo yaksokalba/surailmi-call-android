@@ -343,7 +343,7 @@ const QR_DEFAULTS = [
 ];
 const QR_LANGS = ["ko", "en", "ja", "zh"];
 // 등록된 카운터 기기가 비밀번호 없이 할 수 있는 일 (보기 + 채팅 답장). 수정·QR 관리·입금 확인은 비밀번호
-const DEV_OK = new Set(["cc_phones", "cc_log", "cc_holds", "cc_payget", "cc_chat_list", "cc_chat_get", "cc_chat_send", "cc_translate", "cc_aipw_get", "cc_say", "cc_interp_start", "cc_connect_get"]);
+const DEV_OK = new Set(["cc_phones", "cc_log", "cc_holds", "cc_payget", "cc_chat_list", "cc_chat_get", "cc_chat_send", "cc_translate", "cc_aipw_get", "cc_say", "cc_interp_start", "cc_connect_get", "cc_calls_list", "cc_call_mark"]);
 // QR 요청 횟수 제한 없음 (사장 결정). 악용 시 카운터에서 객실 QR 끄기/바꾸기로 차단
 function newToken(): string { return crypto.randomUUID().replace(/-/g, "").slice(0, 16); }
 async function ensureQrItems(sb: any, code: string) {
@@ -381,6 +381,7 @@ async function startLive(sb: any, shop: any, code: string, line: string, roomId:
     // 손님 번호 7일 지나면 지우기
     await sb.from("cc_bookings").update({ phone: null }).eq("shop_code", code).not("phone", "is", null)
       .lt("created_at", new Date(Date.now() - 7 * 86400_000).toISOString());
+    await sb.from("cc_calls").delete().eq("shop_code", code).lt("started_at", new Date(Date.now() - 7 * 86400_000).toISOString());   // 상담 기록 7일 뒤 자동 삭제
     const since = new Date(Date.now() - 3600_000).toISOString();
     const { count } = await sb.from("cc_calls").select("id", { count: "exact", head: true }).eq("shop_code", code).gte("started_at", since);
     if ((count ?? 0) >= CALLS_PER_HOUR) return json({ error: "too_many" }, 429);
@@ -444,7 +445,7 @@ Deno.serve(async (req: Request) => {
         ended_at: new Date().toISOString(), seconds: sec, cost_won: Math.ceil((sec / 60) * WON_PER_MIN),
         lang: str(body.lang, 10) || call.lang, sess_hash: null,
       }).eq("id", call.id);
-      if (call.line === "reserve" && !call.result && sec >= 5) await notifyOnce(sb, code, `[콜센터 상담] 요약 없이 통화가 끝났습니다 (${sec}초) · 필요하면 로그 확인`);
+      if (call.line === "reserve" && !call.result && sec >= 5) { await sb.from("cc_calls").update({ result: "other", summary: `요약 없이 통화가 끝남 (${sec}초)` }).eq("id", call.id); await notifyOnce(sb, code, `[새 상담 도착] 요약 없이 끝난 통화 · '상담 기록'에서 확인하세요`); }
       return json({ ok: true, seconds: sec });
     }
     if (call.ended_at) return json({ error: "ended" }, 409);
@@ -527,19 +528,22 @@ Deno.serve(async (req: Request) => {
       } else {
         const why = str(a.reason, 200);
         const r = await ccSendFull(sb, code, "req", `[통화 연결 요청] ${why || "손님이 담당자 통화를 원함"}`, undefined, undefined, true);
-        await sb.from("cc_calls").update({ result: "callback", summary: `담당자 연결 요청: ${why}` }).eq("id", call.id);
+        await sb.from("cc_calls").update({ result: "callback", summary: `담당자 연결 요청: ${why}`, needs_callback: true }).eq("id", call.id);
         result = { ok: true, mode: "callback_request", delivered_to_reserve_phones: r.n,
           note: "전화 바로 연결 기능은 아직 준비 중이다. 담당자(예약폰)에게 연결 요청을 보냈으니 곧 전화드린다고 안내하고, 손님 성함과 회신 번호를 확인한 뒤 report_call(needs_callback=true)을 호출." };
       }
     } else if (name === "report_call") {
       const res = ["booked", "inquiry", "not_available", "callback", "other"].includes(a.result) ? a.result : "other";
       const summary = str(a.summary, 200);
-      await sb.from("cc_calls").update({ result: res, summary, lang: str(a.language, 10) || call.lang }).eq("id", call.id);
+      const gp = str(a.guest_phone, 20).replace(/[^0-9+]/g, "");
+      await sb.from("cc_calls").update({ result: res, summary, lang: str(a.language, 10) || call.lang,
+        guest_name: str(a.guest_name, 30) || null, guest_phone: gp || null, details: str(a.details, 600) || null,
+        needs_callback: !!a.needs_callback || res === "callback" }).eq("id", call.id);
       let sent = 0;
       // 예약은 결제 확인 때 알림이 가므로 여기선 보내지 않음. 나머지 문의는 한 번 울림
       // 투숙객 요청을 이미 보냈다면 같은 내용을 한 번 더 보내지 않음
       if (summary && call.result !== "guest_request") {   // 모든 상담 내용은 예약폰으로 문자 전달
-        sent = await notifyOnce(sb, code, `[콜센터 상담] ${summary}${a.needs_callback ? " · 회신 필요" : ""}${str(a.language, 10) && str(a.language, 10) !== "ko" ? " · 언어 " + str(a.language, 10) : ""}`);
+        sent = await notifyOnce(sb, code, `[새 상담 도착]${a.needs_callback || res === "callback" ? " 회신 필요" : ""} · 카운터 '상담 기록'에서 확인하세요`);   // 내용은 문자에 싣지 않음(앱 안 기록, 7일 뒤 자동 삭제)
       }
       result = { ok: true, notified: sent };
     } else {
@@ -717,6 +721,21 @@ Deno.serve(async (req: Request) => {
     return json({ ok: true });
   }
   if (action === "cc_interp_start") return await startLive(sb, shop, code, "guest", null);   // 카운터 AI 통역(실시간 음성, 도구 없음)
+  if (action === "cc_calls_list") {   // 통화별 상담 기록 (7일 지나면 삭제)
+    await sb.from("cc_calls").delete().eq("shop_code", code).lt("started_at", new Date(Date.now() - 7 * 86400_000).toISOString());
+    const { data } = await sb.from("cc_calls").select("id,line,room_id,started_at,seconds,lang,result,summary,guest_name,guest_phone,details,needs_callback,done,memo,cc_bookings(checkin,nights,guests,total,status,hold_until,cc_rooms(name))")
+      .eq("shop_code", code).not("result", "is", null).order("started_at", { ascending: false }).limit(100);
+    return json({ ok: true, calls: data ?? [] });
+  }
+  if (action === "cc_call_mark") {
+    const id = str(body.id, 40); if (!id) return json({ error: "bad" }, 400);
+    const upd: Record<string, unknown> = {};
+    if (typeof body.done === "boolean") upd.done = body.done;
+    if (typeof body.memo === "string") upd.memo = str(body.memo, 300) || null;
+    if (!Object.keys(upd).length) return json({ error: "bad" }, 400);
+    await sb.from("cc_calls").update(upd).eq("id", id).eq("shop_code", code);
+    return json({ ok: true });
+  }
   if (action === "cc_connect_get") {
     const { data: cs } = await sb.from("cc_settings").select("connect_from,connect_to,connect_number").eq("shop_code", code).maybeSingle();
     return json({ ok: true, from: cs?.connect_from || "09:00", to: cs?.connect_to || "21:00", number: cs?.connect_number || "" });
