@@ -321,7 +321,7 @@ const QR_DEFAULTS = [
 ];
 const QR_LANGS = ["ko", "en", "ja", "zh"];
 // 등록된 카운터 기기가 비밀번호 없이 할 수 있는 일 (보기 + 채팅 답장). 수정·QR 관리·입금 확인은 비밀번호
-const DEV_OK = new Set(["cc_phones", "cc_log", "cc_holds", "cc_payget", "cc_chat_list", "cc_chat_get", "cc_chat_send", "cc_translate", "cc_aipw_get", "cc_say"]);
+const DEV_OK = new Set(["cc_phones", "cc_log", "cc_holds", "cc_payget", "cc_chat_list", "cc_chat_get", "cc_chat_send", "cc_translate", "cc_aipw_get", "cc_say", "cc_interp_start"]);
 // QR 요청 횟수 제한 없음 (사장 결정). 악용 시 카운터에서 객실 QR 끄기/바꾸기로 차단
 function newToken(): string { return crypto.randomUUID().replace(/-/g, "").slice(0, 16); }
 async function ensureQrItems(sb: any, code: string) {
@@ -678,6 +678,7 @@ Deno.serve(async (req: Request) => {
     await sb.from("cc_devices").delete().eq("shop_code", code);
     return json({ ok: true });
   }
+  if (action === "cc_interp_start") return await startLive(sb, shop, code, "guest", null);   // 카운터 AI 통역(실시간 음성, 도구 없음)
   if (action === "cc_say") {   // 카운터 → 지정한 직원 한 명(이름)에게 음성 문자 (알림 울림)
     const text = str(body.text, 120), to = str(body.to, 12);
     if (!text || !to) return json({ error: "bad" }, 400);
