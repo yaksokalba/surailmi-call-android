@@ -5,7 +5,23 @@ import { createClient } from "npm:@supabase/supabase-js@2";
 
 const MODEL = Deno.env.get("CC_MODEL") ?? "gemini-3.8-live";
 const WON_PER_MIN = 20;          // 비용 추정(원/분). 실제 청구서로 나중에 보정
-const HOLD_MIN = 30;             // 결제 전 방 잡아두는 시간(분)
+const HOLD_MIN = 180;            // 통장 입금 건: 낮(09~21시)에 방 잡아두는 최대 시간(분)
+// 방 잡기 정책: 낮(09~21시)에는 최대 3시간(밤 9시까지만) 방을 잡고, 밤(21~09시)에는 방을 잡지 않는다
+// (사장님이 자는 동안 방이 막혀 PG·OTA·홈페이지 예약이 확정되지 못하는 일을 막기 위함)
+function holdPlan(now = Date.now()): { block: boolean; until: number } {
+  const k = new Date(now + 9 * 3600_000), h = k.getUTCHours();
+  const mid = Date.UTC(k.getUTCFullYear(), k.getUTCMonth(), k.getUTCDate()) - 9 * 3600_000;   // 오늘 0시(한국)
+  if (h >= 9 && h < 21) return { block: true, until: Math.min(now + HOLD_MIN * 60000, mid + 21 * 3600_000) };
+  return { block: false, until: (h >= 21 ? mid + 86400_000 : mid) + 12 * 3600_000 };   // 접수 기록은 다음날 낮 12시까지
+}
+// 담당자 통화 연결 가능 시간 (한국 시간 HH:MM, 밤을 넘기는 설정도 허용)
+function inWindow(from: string, to: string, now = Date.now()): boolean {
+  const k = new Date(now + 9 * 3600_000), m = k.getUTCHours() * 60 + k.getUTCMinutes();
+  const p = (x: string) => { const [a, b] = x.split(":"); return parseInt(a, 10) * 60 + parseInt(b, 10); };
+  const f = p(from), t = p(to);
+  if (!(f >= 0 && t >= 0)) return false;
+  return f <= t ? m >= f && m < t : m >= f || m < t;
+}
 const CALLS_PER_HOUR = 60;       // 가게당 시간당 통화 시작 한도(남용 방지)
 
 const cors = {
@@ -139,12 +155,12 @@ async function pushStaff(sb: any, code: string, data: Record<string, string>, tt
   return sent;
 }
 // 직원 폰으로 보내는 문자. req(투숙객 요청) = 예약폰·투숙객폰 모두 확인할 때까지 울림, info(예약 성사·문의) = 예약폰만 한 번
-async function ccSendFull(sb: any, code: string, kind: "req" | "info", text: string, roomId?: number, toName?: string): Promise<{ id: string; n: number }> {
+async function ccSendFull(sb: any, code: string, kind: "req" | "info", text: string, roomId?: number, toName?: string, reserveOnly = false): Promise<{ id: string; n: number }> {
   const id = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
   await sb.from("cc_msgs").insert(roomId ? { id, shop_code: code, kind, text, room_id: roomId } : { id, shop_code: code, kind, text });
   await broadcast(code, "cc", { id, kind });   // 카운터는 이 신호를 받으면 비밀번호로 목록을 새로 불러옴 (내용은 싣지 않음)
   const n = await pushStaff(sb, code, { type: kind === "req" ? "cc_req" : "cc_info", id, text, ts: String(Date.now()) },
-    kind === "req" ? "600s" : "3600s", kind === "req" ? () => true : (r) => r === "reserve", toName);
+    kind === "req" ? "600s" : "3600s", kind === "req" && !reserveOnly ? () => true : (r) => r === "reserve", toName);
   return { id, n };
 }
 async function ccSend(sb: any, code: string, kind: "req" | "info", text: string): Promise<number> {
@@ -229,19 +245,25 @@ async function pmsHold(sb: any, code: string, a: any, lang: string) {
   if (a.guests > room.cap_max) return { ok: false, reason: "too_many_guests", max: room.cap_max };
   await cleanupHolds(sb, code);
   const total = room.price > 0 ? priceOf(room, a.nights, a.guests) : 0;
+  const plan = holdPlan();
   const { data: bk, error } = await sb.from("cc_bookings").insert({
     shop_code: code, room_id: room.id, checkin: a.checkin, nights: a.nights, guests: a.guests,
     guest_name: a.guest_name || null, phone: a.phone || null, lang, total, status: "hold",
-    hold_until: new Date(Date.now() + HOLD_MIN * 60000).toISOString(),
+    hold_until: new Date(plan.until).toISOString(),
   }).select("id").single();
   if (error) return { ok: false, reason: "db" };
-  const rows = Array.from({ length: a.nights }, (_, i) => ({ room_id: room.id, night: addDays(a.checkin, i), booking_id: bk.id }));
-  const { error: ne } = await sb.from("cc_nights").insert(rows);
-  if (ne) {   // 같은 방·같은 날을 누가 먼저 잡음 (동시 통화 겹침 방지)
-    await sb.from("cc_bookings").delete().eq("id", bk.id);
-    return { ok: false, reason: "just_taken" };
+  if (plan.block) {
+    const rows = Array.from({ length: a.nights }, (_, i) => ({ room_id: room.id, night: addDays(a.checkin, i), booking_id: bk.id }));
+    const { error: ne } = await sb.from("cc_nights").insert(rows);
+    if (ne) {   // 같은 방·같은 날을 누가 먼저 잡음 (동시 통화 겹침 방지)
+      await sb.from("cc_bookings").delete().eq("id", bk.id);
+      return { ok: false, reason: "just_taken" };
+    }
   }
-  return { ok: true, booking_id: bk.id, room: room.name, total, total_text: total ? won(total) : "가격 미등록", hold_minutes: HOLD_MIN };
+  return { ok: true, booking_id: bk.id, room: room.name, total, total_text: total ? won(total) : "가격 미등록", room_blocked: plan.block,
+    hold_until_text: plan.block ? kstClock(new Date(plan.until).toISOString()) : "",
+    note: plan.block ? `입금 확인 전까지 ${kstClock(new Date(plan.until).toISOString())}까지 방을 잡아둔다고 안내. 사장님이 입금을 확인한 뒤 확정 문자를 드린다고 안내.`
+      : "지금은 밤(21~09시)이라 방을 잡아두지 않는다. 사장님이 아침에 확인하며 그 사이 다른 예약이 먼저 확정되면 이 요청은 어려울 수 있다고 솔직히 안내. 확정 전에는 예약 완료라고 말하지 않는다." };
 }
 
 // ---------------------------------------------------------------- PMS 연결 자리 (어댑터)
@@ -276,13 +298,13 @@ function kstClock(iso: string): string {
   const d = new Date(Date.parse(iso) + 9 * 3600_000);
   return `${d.getUTCHours()}:${String(d.getUTCMinutes()).padStart(2, "0")}`;
 }
-function payText(shopName: string, st: any, bk: any): { kr: string; en: string } {
-  const room = bk.cc_rooms?.name ?? "", until = bk.hold_until ? kstClock(bk.hold_until) : "";
+function payText(shopName: string, st: any, bk: any, blocked = true): { kr: string; en: string } {
+  const room = bk.cc_rooms?.name ?? "", until = blocked && bk.hold_until ? kstClock(bk.hold_until) : "";
   const acct = `${st.pay_bank} ${st.pay_account} (${st.pay_holder})`;
   const note = st.pay_note ? `\n${st.pay_note}` : "";
   return {
-    kr: `[${shopName}] ${bk.guest_name ? bk.guest_name + "님 " : ""}예약 결제 안내\n${room} / ${bk.checkin} / ${bk.nights}박 / ${bk.guests}명\n결제 금액: ${bk.total ? won(bk.total) : "확인 후 안내"}\n입금 계좌: ${acct}\n${until ? until + "까지 " : ""}입금해 주시면 확인 후 예약이 확정됩니다.${note}`,
-    en: `[${shopName}] Payment info\n${room} / check-in ${bk.checkin} / ${bk.nights} night(s) / ${bk.guests} guest(s)\nAmount: ${bk.total ? bk.total.toLocaleString("en-US") + " KRW" : "to be confirmed"}\nBank transfer to: ${acct}\n${until ? "Please pay by " + until + " (KST). " : ""}Your booking is confirmed once the deposit is verified.`,
+    kr: `[${shopName}] ${bk.guest_name ? bk.guest_name + "님 " : ""}예약 결제 안내\n${room} / ${bk.checkin} / ${bk.nights}박 / ${bk.guests}명\n결제 금액: ${bk.total ? won(bk.total) : "확인 후 안내"}\n입금 계좌: ${acct}\n${until ? until + "까지 " : ""}입금해 주시면 사장님이 확인한 뒤 예약 확정 문자를 드립니다.${blocked ? "" : "\n※ 야간(21시~9시) 접수 건은 방을 미리 잡아두지 않아, 사장님이 확인하는 시점에 방이 남아 있어야 확정됩니다."}${note}`,
+    en: `[${shopName}] Payment info\n${room} / check-in ${bk.checkin} / ${bk.nights} night(s) / ${bk.guests} guest(s)\nAmount: ${bk.total ? bk.total.toLocaleString("en-US") + " KRW" : "to be confirmed"}\nBank transfer to: ${acct}\n${until ? "Please pay by " + until + " (KST). " : ""}The owner will send a confirmation once the deposit is verified.${blocked ? "" : " (Night requests, 21:00-09:00, do not hold the room; it must still be available when the owner checks.)"}`,
   };
 }
 
@@ -321,7 +343,7 @@ const QR_DEFAULTS = [
 ];
 const QR_LANGS = ["ko", "en", "ja", "zh"];
 // 등록된 카운터 기기가 비밀번호 없이 할 수 있는 일 (보기 + 채팅 답장). 수정·QR 관리·입금 확인은 비밀번호
-const DEV_OK = new Set(["cc_phones", "cc_log", "cc_holds", "cc_payget", "cc_chat_list", "cc_chat_get", "cc_chat_send", "cc_translate", "cc_aipw_get", "cc_say", "cc_interp_start"]);
+const DEV_OK = new Set(["cc_phones", "cc_log", "cc_holds", "cc_payget", "cc_chat_list", "cc_chat_get", "cc_chat_send", "cc_translate", "cc_aipw_get", "cc_say", "cc_interp_start", "cc_connect_get"]);
 // QR 요청 횟수 제한 없음 (사장 결정). 악용 시 카운터에서 객실 QR 끄기/바꾸기로 차단
 function newToken(): string { return crypto.randomUUID().replace(/-/g, "").slice(0, 16); }
 async function ensureQrItems(sb: any, code: string) {
@@ -386,11 +408,11 @@ async function startLive(sb: any, shop: any, code: string, line: string, roomId:
     const { data: call, error } = await sb.from("cc_calls").insert({ shop_code: code, line, sess_hash: await sha256hex(sess), ...(roomId ? { room_id: roomId } : {}) }).select("id").single();
     if (error) return json({ error: "db" }, 500);
     const [{ data: st }, { data: rooms }] = await Promise.all([
-      sb.from("cc_settings").select("info").eq("shop_code", code).maybeSingle(),
+      sb.from("cc_settings").select("info,connect_from,connect_to").eq("shop_code", code).maybeSingle(),
       sb.from("cc_rooms").select("name,cap_std,cap_max").eq("shop_code", code).eq("active", true).order("id"),
     ]);
     return json({ ok: true, token, ver, model: MODEL, callId: call.id, sess, name: shop.name, unit: shop.unit,
-      info: st?.info ?? "", rooms: rooms ?? [], today: kstToday() });
+      info: st?.info ?? "", rooms: rooms ?? [], today: kstToday(), connect_from: st?.connect_from || "09:00", connect_to: st?.connect_to || "21:00" });
 }
 // ---------------------------------------------------------------- 진입점
 Deno.serve(async (req: Request) => {
@@ -422,6 +444,7 @@ Deno.serve(async (req: Request) => {
         ended_at: new Date().toISOString(), seconds: sec, cost_won: Math.ceil((sec / 60) * WON_PER_MIN),
         lang: str(body.lang, 10) || call.lang, sess_hash: null,
       }).eq("id", call.id);
+      if (call.line === "reserve" && !call.result && sec >= 5) await notifyOnce(sb, code, `[콜센터 상담] 요약 없이 통화가 끝났습니다 (${sec}초) · 필요하면 로그 확인`);
       return json({ ok: true, seconds: sec });
     }
     if (call.ended_at) return json({ error: "ended" }, 409);
@@ -466,15 +489,17 @@ Deno.serve(async (req: Request) => {
       } else if (phone.replace(/\D/g, "").length < 9) {
         result = { ok: false, reason: "no_phone", note: "문자를 받을 휴대폰 번호가 없음. 번호를 다시 물어보고 숫자를 한 번 따라 읽어 확인한 뒤 같은 도구를 다시 호출(phone 인자에 번호)." };
       } else {
-        const t = payText(shop.name, st, bk);
+        const { count: nn } = await sb.from("cc_nights").select("night", { count: "exact", head: true }).eq("booking_id", bk.id);
+        const blocked = (nn ?? 0) > 0;
+        const t = payText(shop.name, st, bk, blocked);
         const useKr = !bk.lang || String(bk.lang).toLowerCase().startsWith("ko");
         const text = useKr ? t.kr : t.en;
         await sb.from("cc_bookings").update({ payment_sent: true, phone, payment_text: t.kr + "\n\n" + t.en }).eq("id", bk.id);
         const sent = await (await getSmsSender(sb, code))(sb, code, bk.id, phone, text);
-        await notifyOnce(sb, code, `[결제 대기] ${(bk as any).cc_rooms?.name ?? ""} ${bk.checkin} ${bk.nights}박 ${bk.guest_name ?? ""} ${bk.total ? won(bk.total) : ""} · ${sent.ok ? "결제 안내 문자 발송 요청함" : "문자 발송 불가(예약폰 없음) – 카운터에서 안내문 복사"} · 입금 확인되면 카운터에서 '입금 확인'`);
+        await notifyOnce(sb, code, `[입금 확인 요청] ${(bk as any).cc_rooms?.name ?? ""} ${bk.checkin} ${bk.nights}박 ${bk.guests}명 ${bk.guest_name ?? ""} ${phone} ${bk.total ? won(bk.total) : ""} · ${blocked ? "방 잡음 ~" + (bk.hold_until ? kstClock(bk.hold_until) : "") : "야간이라 방 안 잡음"} · ${sent.ok ? "손님에게 계좌 안내 문자 발송 요청함" : "문자 발송 불가(예약폰 없음)"} · 통장 입금을 확인한 뒤 PMS에 직접 등록하고 손님께 확정 연락하세요`);
         result = sent.ok
           ? { ok: true, sms: "requested", total_text: bk.total ? won(bk.total) : "가격 미등록", pay_until: bk.hold_until ? kstClock(bk.hold_until) : "",
-              note: "결제 안내 문자를 손님 번호로 보냈다고 안내(계좌번호는 말로 부르지 말 것). 몇 분 내 도착하며 안 오면 다시 전화 달라고 안내. 입금이 확인되면 예약이 확정되고 입금 전까지 방을 잡아둔다고 안내." }
+              note: "결제 안내 문자를 손님 번호로 보냈다고 안내(계좌번호는 말로 부르지 말 것). 몇 분 내 도착하며 안 오면 다시 전화 달라고 안내. 사장님이 입금을 확인한 뒤 확정 문자를 드린다고 안내(방 잡기 여부는 hold_room 결과대로)." }
           : { ok: false, reason: "sms_unavailable", note: "지금 문자를 보낼 수 없음. 사장님이 곧 따로 연락드려 결제 안내를 하겠다고 안내하고 계좌번호는 말하지 말 것." };
       }
     } else if (name === "guest_request") {
@@ -493,6 +518,19 @@ Deno.serve(async (req: Request) => {
         result = { ok: true, delivered_to_staff_phones: sent,
           note: sent ? "직원에게 전달됨. 직원이 확인하기 전에는 '전달했다'고만 안내하고 도착 시간을 약속하지 말 것." : "직원 폰이 연결돼 있지 않음. 접수만 되었다고 안내할 것." };
       }
+    } else if (name === "connect_staff") {   // 담당자(예약폰) 통화 연결: 설정한 시간 안에서만
+      const { data: cs } = await sb.from("cc_settings").select("connect_from,connect_to,connect_number").eq("shop_code", code).maybeSingle();
+      const from = cs?.connect_from || "09:00", to = cs?.connect_to || "21:00";
+      if (!inWindow(from, to)) {
+        result = { ok: false, reason: "after_hours", from, to,
+          note: `담당자 통화 연결은 ${from}~${to}에만 가능하다. 지금은 연결할 수 없다고 정중히 안내하고, 이름·연락처·용건을 받아 report_call(needs_callback=true)로 남기면 담당자가 확인 후 연락한다고 안내.` };
+      } else {
+        const why = str(a.reason, 200);
+        const r = await ccSendFull(sb, code, "req", `[통화 연결 요청] ${why || "손님이 담당자 통화를 원함"}`, undefined, undefined, true);
+        await sb.from("cc_calls").update({ result: "callback", summary: `담당자 연결 요청: ${why}` }).eq("id", call.id);
+        result = { ok: true, mode: "callback_request", delivered_to_reserve_phones: r.n,
+          note: "전화 바로 연결 기능은 아직 준비 중이다. 담당자(예약폰)에게 연결 요청을 보냈으니 곧 전화드린다고 안내하고, 손님 성함과 회신 번호를 확인한 뒤 report_call(needs_callback=true)을 호출." };
+      }
     } else if (name === "report_call") {
       const res = ["booked", "inquiry", "not_available", "callback", "other"].includes(a.result) ? a.result : "other";
       const summary = str(a.summary, 200);
@@ -500,8 +538,8 @@ Deno.serve(async (req: Request) => {
       let sent = 0;
       // 예약은 결제 확인 때 알림이 가므로 여기선 보내지 않음. 나머지 문의는 한 번 울림
       // 투숙객 요청을 이미 보냈다면 같은 내용을 한 번 더 보내지 않음
-      if (res !== "booked" && summary && call.result !== "guest_request") {
-        sent = await notifyOnce(sb, code, `[콜센터 문의] ${summary}${a.needs_callback ? " · 회신 필요" : ""}`);
+      if (summary && call.result !== "guest_request") {   // 모든 상담 내용은 예약폰으로 문자 전달
+        sent = await notifyOnce(sb, code, `[콜센터 상담] ${summary}${a.needs_callback ? " · 회신 필요" : ""}${str(a.language, 10) && str(a.language, 10) !== "ko" ? " · 언어 " + str(a.language, 10) : ""}`);
       }
       result = { ok: true, notified: sent };
     } else {
@@ -679,6 +717,17 @@ Deno.serve(async (req: Request) => {
     return json({ ok: true });
   }
   if (action === "cc_interp_start") return await startLive(sb, shop, code, "guest", null);   // 카운터 AI 통역(실시간 음성, 도구 없음)
+  if (action === "cc_connect_get") {
+    const { data: cs } = await sb.from("cc_settings").select("connect_from,connect_to,connect_number").eq("shop_code", code).maybeSingle();
+    return json({ ok: true, from: cs?.connect_from || "09:00", to: cs?.connect_to || "21:00", number: cs?.connect_number || "" });
+  }
+  if (action === "cc_connect_set") {   // 관리자 비밀번호 필요
+    const hm = (x: unknown) => (typeof x === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(x) ? x : "");
+    const f = hm(body.from), t = hm(body.to), num = typeof body.number === "string" ? body.number.replace(/[^0-9]/g, "").slice(0, 12) : "";
+    if (!f || !t || (num && num.length < 9)) return json({ error: "bad" }, 400);
+    await sb.from("cc_settings").upsert({ shop_code: code, connect_from: f, connect_to: t, connect_number: num || null, updated_at: new Date().toISOString() });
+    return json({ ok: true });
+  }
   if (action === "cc_say") {   // 카운터 → 지정한 직원 한 명(이름)에게 음성 문자 (알림 울림)
     const text = str(body.text, 120), to = str(body.to, 12);
     if (!text || !to) return json({ error: "bad" }, 400);
