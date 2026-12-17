@@ -160,19 +160,33 @@ async function notifyGuestRequest(sb: any, _shop: any, _room: string, text: stri
 // ---------------------------------------------------------------- Gemini 글 도우미 (통역·손님 AI). 키는 서버 비밀값 GEMINI_API_KEY
 const LANG_NAME: Record<string, string> = { ko: "Korean", en: "English", ja: "Japanese", zh: "Chinese (Simplified)", vi: "Vietnamese", th: "Thai",
   id: "Indonesian", ru: "Russian", fr: "French", es: "Spanish", de: "German", mn: "Mongolian" };
+// 글 모델: 환경값(CC_TEXT_MODEL) → 별칭(최신판) 순서로 시도. 404(없는 모델)면 다음 모델로, 어떤 모델이 되는지 로그에 남김
+const TEXT_MODELS = ["gemini-flash-latest", "gemini-2.5-flash", "gemini-3-flash", "gemini-2.0-flash"];
+let goodModel = "";
 async function gemini(system: string, user: string, max = 400): Promise<string> {
   const key = Deno.env.get("GEMINI_API_KEY"); if (!key) return "";
-  try {
-    const m = Deno.env.get("CC_TEXT_MODEL") ?? "gemini-2.5-flash";
-    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, {
-      method: "POST", headers: { "Content-Type": "application/json", "x-goog-api-key": key },
-      body: JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents: [{ role: "user", parts: [{ text: user }] }],
-        generationConfig: { temperature: 0.2, maxOutputTokens: max } }),
-    });
-    if (!r.ok) { console.error("gemini_failed", r.status); await r.text(); return ""; }
+  const first = goodModel || Deno.env.get("CC_TEXT_MODEL") || "";
+  const list = [...(first ? [first] : []), ...TEXT_MODELS.filter((m) => m !== first)];
+  for (const m of list) {
+    try {
+      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, {
+        method: "POST", headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+        body: JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents: [{ role: "user", parts: [{ text: user }] }],
+          generationConfig: { temperature: 0.2, maxOutputTokens: max, thinkingConfig: { thinkingBudget: 0 } } }),
+      });
+      if (!r.ok) { console.error("gemini_failed", m, r.status); await r.text(); if (r.status === 404 || r.status === 400) continue; return ""; }
+      const j = await r.json();
+      const out = String((j?.candidates?.[0]?.content?.parts ?? []).map((p: any) => p?.text ?? "").join("")).trim();
+      if (out) { goodModel = m; return out; }
+      console.error("gemini_empty", m);
+    } catch (e) { console.error("gemini_error", m, String(e).slice(0, 120)); }
+  }
+  try {   // 진단: 이 키로 쓸 수 있는 글 모델 이름을 로그에 남김
+    const r = await fetch("https://generativelanguage.googleapis.com/v1beta/models?pageSize=100", { headers: { "x-goog-api-key": key } });
     const j = await r.json();
-    return String((j?.candidates?.[0]?.content?.parts ?? []).map((p: any) => p?.text ?? "").join("")).trim();
-  } catch (e) { console.error("gemini_error", String(e).slice(0, 120)); return ""; }
+    console.error("gemini_models", (j?.models ?? []).filter((x: any) => (x.supportedGenerationMethods ?? []).includes("generateContent")).map((x: any) => String(x.name).replace("models/", "")).slice(0, 40).join(","));
+  } catch { /* */ }
+  return "";
 }
 async function translate(text: string, to: string): Promise<string> {
   const lg = LANG_NAME[to]; if (!lg) return "";
