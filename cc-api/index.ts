@@ -550,7 +550,11 @@ Deno.serve(async (req: Request) => {
       let sent = 0;
       // 예약은 결제 확인 때 알림이 가므로 여기선 보내지 않음. 나머지 문의는 한 번 울림
       // 투숙객 요청을 이미 보냈다면 같은 내용을 한 번 더 보내지 않음
-      if (summary && call.result !== "guest_request") {   // 모든 상담 내용은 예약폰으로 문자 전달
+      if (summary && call.line === "guest" && call.result !== "guest_request") {   // 투숙객(QR·AI) 문의는 상담 기록이 아니라 '투숙객 요청'(투숙객이 남긴 말)으로
+        let rid: number | undefined, rtx = "";
+        if (call.room_id) { const { data: rr } = await sb.from("cc_rooms").select("id,name,label").eq("id", call.room_id).eq("shop_code", code).maybeSingle(); if (rr) { rid = rr.id; rtx = roomText(rr, shop.unit || ""); } }
+        sent = (await ccSendFull(sb, code, "req", `[투숙객 AI] ${rtx ? rtx + " " : ""}${summary}`.slice(0, 600), rid)).n;
+      } else if (summary && call.line !== "guest" && call.result !== "guest_request") {   // 070(전화) 상담만 예약폰으로 알림
         sent = await notifyOnce(sb, code, `[새 상담 도착]${a.needs_callback || res === "callback" ? " 회신 필요" : ""} · 카운터 '상담 기록'에서 확인하세요`);   // 내용은 문자에 싣지 않음(앱 안 기록, 7일 뒤 자동 삭제)
       }
       result = { ok: true, notified: sent };
@@ -732,7 +736,7 @@ Deno.serve(async (req: Request) => {
   if (action === "cc_calls_list") {   // 통화별 상담 기록 (7일 지나면 삭제)
     await sb.from("cc_calls").delete().eq("shop_code", code).lt("started_at", new Date(Date.now() - 7 * 86400_000).toISOString());
     const { data } = await sb.from("cc_calls").select("id,line,room_id,started_at,seconds,lang,result,summary,guest_name,guest_phone,details,needs_callback,done,memo,cc_bookings(checkin,nights,guests,total,status,hold_until,cc_rooms(name))")
-      .eq("shop_code", code).not("result", "is", null).order("started_at", { ascending: false }).limit(100);
+      .eq("shop_code", code).eq("line", "reserve").not("result", "is", null).order("started_at", { ascending: false }).limit(100);
     return json({ ok: true, calls: data ?? [] });
   }
   if (action === "cc_call_mark") {
