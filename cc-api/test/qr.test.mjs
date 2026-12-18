@@ -130,6 +130,19 @@ await call({ action: "cc_chat_list", admin: "pw1234pw" }); assert.ok(!DB.cc_chat
   { const m = DB.cc_msgs.filter((x) => x.text.startsWith("[카운터→응우옌]")).pop(); assert.ok(m.text.includes("[번역]청소 부탁해요") && m.text.includes("(한국어: 청소 부탁해요)"), "번역+원문 병기: " + m.text); }
   r = await call({ action: "cc_say", admin: "pw1234pw", to: "김씨", text: "청소 부탁해요" }); assert.equal(r.s, 200);
   { const m = DB.cc_msgs.filter((x) => x.text.startsWith("[카운터→김씨]")).pop(); assert.equal(m.text, "[카운터→김씨] 청소 부탁해요", "언어 없으면 원문만"); }
+  // 빠르게: 같은 문장은 저장된 번역을 바로 씀(AI 호출 0회), 2.5초 넘게 걸리면 원문만 먼저 보내고 늦게 온 번역은 저장
+  { const f1 = globalThis.fetch; let calls = 0; globalThis.fetch = async (u, o) => { if (String(u).includes("generativelanguage")) calls++; return f1(u, o); };
+    r = await call({ action: "cc_say", admin: "pw1234pw", to: "응우옌", text: "청소 부탁해요" }); assert.equal(r.s, 200);
+    assert.equal(calls, 0, "저장된 번역은 AI를 부르지 않음");
+    assert.ok(DB.cc_tr_cache.length >= 1);
+    globalThis.fetch = async (u, o) => { if (String(u).includes("generativelanguage")) { await new Promise((x) => setTimeout(x, 3200)); } return f1(u, o); };
+    const t0 = Date.now();
+    r = await call({ action: "cc_say", admin: "pw1234pw", to: "응우옌", text: "느린 문장" }); assert.equal(r.s, 200);
+    assert.ok(Date.now() - t0 < 3000, "2.5초 안에 응답: " + (Date.now() - t0));
+    { const m = DB.cc_msgs.filter((x) => x.text.startsWith("[카운터→응우옌]")).pop(); assert.equal(m.text, "[카운터→응우옌] 느린 문장", "늦으면 원문만"); }
+    await new Promise((x) => setTimeout(x, 1500));
+    assert.ok(DB.cc_tr_cache.some((x) => x.src === "느린 문장"), "늦게 온 번역은 저장");
+    globalThis.fetch = f1; }
   r = await call({ action: "cc_setlang", admin: "pw1234pw", name: "응우옌", lang: "" }); assert.equal(r.s, 200);
   assert.equal((DB.cc_phone_lang ?? []).length, 0, "한국어로 되돌리면 삭제");
   r = await call({ action: "cc_translate", admin: "pw1234pw", text: "안녕하세요", to: "en" }); assert.equal(r.d.out, "[번역]안녕하세요");
