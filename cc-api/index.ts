@@ -580,18 +580,28 @@ Deno.serve(async (req: Request) => {
       if (de) return json({ ok: true, dup: true });
       await sb.from("cc_deposits").delete().eq("shop_code", code).lt("created_at", new Date(Date.now() - 7 * 86400_000).toISOString());
       const since = new Date(Date.now() - 36 * 3600_000).toISOString();
-      const { data: cand } = await sb.from("cc_bookings")
-        .select("id,status,room_id,checkin,nights,guests,guest_name,total,phone,lang,created_at,cc_rooms(name)")
-        .eq("shop_code", code).eq("total", amount).in("status", ["hold", "canceled"]).gt("created_at", since).order("created_at", { ascending: false }).limit(20);
+      const sel = "id,status,room_id,checkin,nights,guests,guest_name,total,phone,lang,created_at,cc_rooms(name)";
       const same = (n: string, t: string) => n.length >= 2 && t.length >= 2 && (n === t || n.startsWith(t) || t.startsWith(n));
-      const hit = (cand ?? []).filter((b: any) => { const n = String(b.guest_name ?? "").replace(/\s+/g, ""); return n && names.some((t) => same(n, t)); });
+      const nameHit = (b: any) => { const n = String(b.guest_name ?? "").replace(/\s+/g, ""); return !!n && names.some((t) => same(n, t)); };
+      // 이름이 같은 기존 예약 전부(대기·확정·최근 취소) — 금액·객실·날짜·상태를 비교하려고 모음
+      const { data: rel0 } = await sb.from("cc_bookings").select(sel).eq("shop_code", code).in("status", ["hold", "paid", "canceled"])
+        .gt("checkin", addDays(kstToday(), -3)).order("created_at", { ascending: false }).limit(200);
+      const related: any[] = (rel0 ?? []).filter((b: any) => (b.status !== "canceled" || b.created_at > since) && nameHit(b));
+      const hit = related.filter((b: any) => b.total === amount && (b.status === "hold" || b.status === "canceled"));
       const label = `${amount.toLocaleString("ko-KR")}원${names.length ? " (" + names.slice(0, 3).join(", ") + ")" : ""}`;
-      if (hit.length !== 1) {
+      const stKr: Record<string, string> = { hold: "입금대기", paid: "확정", canceled: "취소" };
+      const brief = (b: any) => `[${b.cc_rooms?.name ?? ""} ${b.checkin} ${b.nights}박 ${b.guest_name} ${b.total ? won(b.total) : "금액없음"} ${stKr[b.status] ?? b.status}]`;
+      // 금액·이름이 맞는 입금 대기가 딱 하나여도, 같은 이름·같은 금액의 다른 예약(이미 확정 등)이 있으면 동명이인·중복 입금일 수 있어 확정하지 않음
+      const twin = hit.length === 1 ? related.filter((b: any) => b.id !== hit[0].id && b.total === amount && b.status !== "canceled") : [];
+      if (hit.length !== 1 || twin.length) {
         const { count: pend } = await sb.from("cc_bookings").select("id", { count: "exact", head: true }).eq("shop_code", code).eq("status", "hold");
-        if ((hit.length > 1) || (pend ?? 0) > 0) {
-          await sb.from("cc_deposits").update({ status: hit.length > 1 ? "multi" : "nomatch" }).eq("id", did);
-          await notifyOnce(sb, code, `[입금 확인 필요] ${label} 입금됨 · ${hit.length > 1 ? "같은 조건의 예약이 여러 개라 자동 확정을 못 했습니다" : "일치하는 입금 대기 예약이 없습니다(이름·금액 확인)"} · 통장과 예약 목록을 확인하세요`);
-        } else await sb.from("cc_deposits").update({ status: "ignored" }).eq("id", did);
+        let st = "ignored", msg = "";
+        if (twin.length) { st = "twin"; msg = `[입금 확인 필요·동명이인?] ${label} 입금됨 · 같은 이름·같은 금액의 예약이 더 있어 자동 확정하지 않았습니다 · ${[hit[0], ...twin].slice(0, 3).map(brief).join(" ")} · 통장과 대조해 직접 확인하세요`; }
+        else if (hit.length > 1) { st = "multi"; msg = `[입금 확인 필요] ${label} 입금됨 · 같은 조건의 예약이 여러 개라 자동 확정을 못 했습니다 · ${hit.slice(0, 3).map(brief).join(" ")} · 통장과 예약 목록을 확인하세요`; }
+        else if (related.length) { st = "namedup"; msg = `[입금 확인 필요·동명이인?] ${label} 입금됨 · 이름은 같은데 금액·객실·날짜가 맞는 입금 대기 예약이 없어 자동 확정하지 않았습니다 · 같은 이름의 기존 예약: ${related.slice(0, 3).map(brief).join(" ")} · 동명이인이거나 금액이 달라진 입금일 수 있으니 확인하세요`; }
+        else if ((pend ?? 0) > 0) { st = "nomatch"; msg = `[입금 확인 필요] ${label} 입금됨 · 일치하는 입금 대기 예약이 없습니다(이름·금액 확인) · 통장과 예약 목록을 확인하세요`; }
+        await sb.from("cc_deposits").update({ status: st }).eq("id", did);
+        if (msg) await notifyOnce(sb, code, msg);
         return json({ ok: true, matched: false });
       }
       const bk: any = hit[0];

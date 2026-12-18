@@ -198,7 +198,7 @@ r = await call({ action: "cc_qr_room", admin: "x", room_id: 2, op: "on" }); asse
   d = await call({ action: "staff_deposit", token: "tk-guest", id: "x2", amount: 210000, names: ["조영화"] }); assert.equal(d.d.ignored, "not_reserve", "예약폰만");
   assert.equal(b1.status, "hold");
   d = await dep({ amount: 99999 }); assert.equal(d.d.matched, false); assert.equal(b1.status, "hold", "금액이 다르면 확정 안 함");
-  assert.ok(DB.cc_msgs.find((x) => x.text.startsWith("[입금 확인 필요]")), "대기 예약이 있는데 안 맞으면 알림");
+  assert.ok(DB.cc_msgs.find((x) => x.text.startsWith("[입금 확인 필요")), "대기 예약이 있는데 안 맞으면 알림");
   d = await dep({ names: ["김철수"] }); assert.equal(d.d.matched, false); assert.equal(b1.status, "hold", "이름이 다르면 확정 안 함");
   const sameId = "dup1";
   d = await dep({ id: sameId }); assert.equal(d.d.matched, true); assert.equal(b1.status, "paid", "금액·이름 일치 → 자동 확정");
@@ -218,6 +218,20 @@ r = await call({ action: "cc_qr_room", admin: "x", room_id: 2, op: "on" }); asse
   // 같은 이름·같은 금액 예약이 둘이면 자동 확정 안 함
   const b4 = mk({ guest_name: "이영희", total: 100000, checkin: "2027-01-05" }), b5 = mk({ guest_name: "이영희", total: 100000, checkin: "2027-01-06" }); DB.cc_bookings.push(b4, b5);
   d = await dep({ amount: 100000, names: ["이영희"] }); assert.equal(d.d.matched, false); assert.equal(b4.status, "hold"); assert.equal(b5.status, "hold");
+  // 동명이인: 이미 확정된 홍길동 예약이 있는데 같은 이름으로 다른 금액 입금 → 확정 없이 확인 알림(기존 예약 정보 포함)
+  const bp = mk({ guest_name: "홍길동", total: 180000, status: "paid", checkin: "2026-12-26" }); DB.cc_bookings.push(bp);
+  let nm0 = DB.cc_msgs.length;
+  d = await dep({ amount: 250000, names: ["홍길동"] }); assert.equal(d.d.matched, false);
+  let al = DB.cc_msgs.slice(nm0).find((x) => x.text.startsWith("[입금 확인 필요·동명이인?]")); assert.ok(al && al.text.includes("홍길동") && al.text.includes("확정") && al.text.includes("2026-12-26"), "기존 예약 정보가 알림에 들어감");
+  // 같은 금액이어도 이미 확정된 예약뿐이면 자동 확정할 대상 없음 → 확인 알림
+  nm0 = DB.cc_msgs.length; d = await dep({ amount: 180000, names: ["홍길동"] }); assert.equal(d.d.matched, false); assert.ok(DB.cc_msgs.slice(nm0).find((x) => x.text.includes("동명이인")));
+  // 입금 대기 홍길동(18만원)이 새로 생겼는데 같은 이름·같은 금액의 확정 예약도 있으면 → 확정하지 않고 확인 알림
+  const bh = mk({ guest_name: "홍길동", total: 180000, checkin: "2027-02-01" }); DB.cc_bookings.push(bh);
+  nm0 = DB.cc_msgs.length; d = await dep({ amount: 180000, names: ["홍길동"] }); assert.equal(d.d.matched, false); assert.equal(bh.status, "hold", "동명이인 가능성 → 자동 확정 안 함");
+  assert.ok(DB.cc_msgs.slice(nm0).find((x) => x.text.startsWith("[입금 확인 필요·동명이인?]") && x.text.includes("같은 이름·같은 금액")));
+  // 금액이 다르면 이름이 같아도 대기 예약은 확정 안 됨
+  nm0 = DB.cc_msgs.length; d = await dep({ amount: 181000, names: ["홍길동"] }); assert.equal(bh.status, "hold");
+  bh.status = "canceled"; bp.status = "canceled";
   // 상관없는 입금(대기 예약이 없을 때)은 조용히 무시
   DB.cc_bookings.forEach((b) => { if (b.status === "hold") b.status = "canceled"; b.created_at = new Date(Date.now() - 40 * 3600e3).toISOString(); });
   const nmsg = DB.cc_msgs.length; d = await dep({ amount: 777000, names: ["누군가"] }); assert.equal(d.d.matched, false); assert.equal(DB.cc_msgs.length, nmsg, "대기 예약이 없으면 알림 없음");
