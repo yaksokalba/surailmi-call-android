@@ -1,6 +1,12 @@
 package kr.surailmi.call
 
+import android.Manifest
 import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.Settings
+import android.widget.Toast
 import android.graphics.Color
 import android.os.Bundle
 import android.os.Handler
@@ -20,6 +26,7 @@ class CcActivity : Activity() {
     private val ui = Handler(Looper.getMainLooper())
     private lateinit var status: TextView
     private lateinit var list: LinearLayout
+    private lateinit var smsBtn: Button
     private var seen = -1
     private val poll = object : Runnable {
         override fun run() {
@@ -41,13 +48,28 @@ class CcActivity : Activity() {
         root.addView(TextView(this).apply { text = "콜센터 문자함"; textSize = 22f; setTextColor(Color.BLACK) })
         status = TextView(this).apply { textSize = 13f; setTextColor(Color.GRAY); setPadding(0, dp(4), 0, dp(8)) }
         root.addView(status)
+        smsBtn = Button(this).apply {
+            text = "⚠ 문자 보내기 권한 허용 (손님에게 계좌 안내를 보내려면 필요)"
+            setBackgroundColor(Color.parseColor("#F5A623")); setTextColor(Color.BLACK)
+            setOnClickListener { requestPermissions(arrayOf(Manifest.permission.SEND_SMS), 7) }
+        }
+        root.addView(smsBtn)
         root.addView(Button(this).apply { text = "새로고침"; setOnClickListener { load() } })
         list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(8), 0, 0) }
         root.addView(list)
         setContentView(ScrollView(this).apply { setBackgroundColor(Color.WHITE); addView(root) })
     }
 
-    override fun onResume() { super.onResume(); ui.post(poll) }
+    private fun smsOk() = checkSelfPermission(Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED
+    override fun onResume() { super.onResume(); smsBtn.visibility = if (smsOk()) android.view.View.GONE else android.view.View.VISIBLE; ui.post(poll) }
+    override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, res: IntArray) {
+        super.onRequestPermissionsResult(code, perms, res)
+        if (code != 7) return
+        if (smsOk()) { smsBtn.visibility = android.view.View.GONE; Toast.makeText(this, "문자 보내기가 허용되었습니다", Toast.LENGTH_SHORT).show(); return }
+        // 이미 거절했거나 설치 앱 제한으로 팝업이 안 뜨는 경우: 앱 정보 화면으로 안내
+        Toast.makeText(this, "앱 정보 > 권한 > SMS(문자)를 허용해 주세요. 허용이 회색이면 앱 정보 오른쪽 위 점 3개 > '제한된 설정 허용' 먼저", Toast.LENGTH_LONG).show()
+        try { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + packageName))) } catch (e: Exception) {}
+    }
     override fun onPause() { ui.removeCallbacks(poll); super.onPause() }
 
     private fun load() {
