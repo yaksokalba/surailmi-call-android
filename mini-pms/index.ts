@@ -50,7 +50,7 @@ Deno.serve(async (req) => {
       if (!row) { await rpc("mp_seed", { p_hotel: h, p_seed: 7 }); row = await hotelRow(h); }
       const { data: rooms } = await sb.from("mp_rooms").select("id,name,type,cap,price").eq("hotel", h).order("id");
       const now = Date.now() + row.clock_offset_sec * 1000;
-      return json({ ok: true, hotel: h, name: row.name, rooms, test_now: kst(now), test_clock: row.clock_offset_sec !== 0,
+      return json({ ok: true, hotel: h, name: row.name, rooms, now_ms: now, test_now: kst(now), test_clock: row.clock_offset_sec !== 0,
         web_hold_min: row.web_hold_min, last_room_date: row.last_room_date,
         last_room: (rooms ?? []).find((r: any) => r.id === row.last_room_id)?.name ?? null });
     }

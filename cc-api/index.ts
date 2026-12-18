@@ -314,7 +314,56 @@ async function pmsHold(sb: any, code: string, a: any, lang: string) {
 type PmsAdapter = {
   availability: (sb: any, code: string, checkin: string, nights: number, guests: number) => Promise<any>;
   hold: (sb: any, code: string, a: any, lang: string) => Promise<any>;
+  // 입금 확인 후 PMS에 확정 요청 (같은 eventId 재전송은 PMS가 1회만 처리). 없으면 콜센터 표만 확정
+  confirm?: (bk: any, eventId: string, amount: number) => Promise<{ ok: boolean; result: string }>;
 };
+// ---------------------------------------------------------------- 미니 PMS(테스트 호텔) 연결 — 가상 데이터 전용
+// 콜센터 객실(cc_rooms)과 미니 PMS 객실은 이름으로 짝지음. 재고·선점·확정 판단은 미니 PMS가 함(콜센터 cc_nights 안 씀)
+const MINI_HOTEL = "testhotel";
+async function miniCall(b: Record<string, unknown>): Promise<any> {
+  const r = await fetch(`${Deno.env.get("SUPABASE_URL")}/functions/v1/mini-pms`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ hotel: MINI_HOTEL, ...b }) });
+  try { return await r.json(); } catch { return { ok: false, reason: "pms_error" }; }
+}
+async function miniAvailability(sb: any, code: string, checkin: string, nights: number, guests: number) {
+  const r = await miniCall({ action: "avail", checkin, checkout: addDays(checkin, nights), guests });
+  if (!r.ok) return { ok: false, reason: "pms_error" };
+  const { data: rooms } = await sb.from("cc_rooms").select("id,name,cap_std,cap_max").eq("shop_code", code).eq("active", true);
+  const byName: Record<string, any> = {}; (rooms ?? []).forEach((x: any) => { byName[x.name] = x; });
+  const available = (r.rooms ?? []).filter((x: any) => x.free && byName[x.name]).slice(0, 12).map((x: any) => ({
+    room_id: byName[x.name].id, name: x.name, capacity: `최대 ${x.cap}명`, price_known: x.total > 0,
+    total_price: x.total || null, total_text: x.total ? won(x.total) : "가격 미등록(사장님 확인 후 안내)" }));
+  return { ok: true, checkin, checkout: addDays(checkin, nights), nights, guests, available };
+}
+async function miniHold(sb: any, code: string, a: any, lang: string) {
+  const { data: room } = await sb.from("cc_rooms").select("id,name,active").eq("id", a.room_id).eq("shop_code", code).maybeSingle();
+  if (!room || !room.active) return { ok: false, reason: "no_room" };
+  const info = await miniCall({ action: "info" });
+  const mroom = (info.rooms ?? []).find((x: any) => x.name === room.name);
+  if (!info.ok || !mroom) return { ok: false, reason: "pms_error" };
+  if (a.guests > mroom.cap) return { ok: false, reason: "too_many_guests", max: mroom.cap };
+  const now = typeof info.now_ms === "number" ? info.now_ms : Date.now();   // 시험 시계
+  const plan = holdPlan(now);
+  const h = await miniCall({ action: "hold", room_id: mroom.id, checkin: a.checkin, checkout: addDays(a.checkin, a.nights), guests: a.guests,
+    name: a.guest_name, phone: a.phone, source: "phone", block: plan.block, until: new Date(plan.until).toISOString() });
+  if (!h.ok) return { ok: false, reason: h.reason === "just_taken" ? "just_taken" : (h.reason || "pms_error") };
+  const { data: bk, error } = await sb.from("cc_bookings").insert({
+    shop_code: code, room_id: room.id, checkin: a.checkin, nights: a.nights, guests: a.guests,
+    guest_name: a.guest_name || null, phone: a.phone || null, lang, total: h.total, status: "hold",
+    hold_until: new Date(plan.until).toISOString(), pms_ref: h.no, pms_blocked: plan.block,
+  }).select("id").single();
+  if (error) return { ok: false, reason: "db" };
+  const untilText = kstClock(new Date(plan.until).toISOString());
+  return { ok: true, booking_id: bk.id, pms_no: h.no, room: room.name, total: h.total, total_text: h.total ? won(h.total) : "가격 미등록",
+    room_blocked: plan.block, hold_until_text: plan.block ? untilText : "",
+    note: plan.block ? `입금 확인 전까지 ${untilText}까지 방을 잡아둔다고 안내. 사장님이 입금을 확인한 뒤 확정 문자를 드린다고 안내.`
+      : "지금은 밤(21~09시)이라 방을 잡아두지 않는다. 사장님이 아침에 확인하며 그 사이 다른 예약이 먼저 확정되면 이 요청은 어려울 수 있다고 솔직히 안내. 확정 전에는 예약 완료라고 말하지 않는다." };
+}
+async function miniConfirm(bk: any, eventId: string, amount: number) {
+  if (!bk.pms_ref) return { ok: false, result: "no_pms_ref" };
+  const r = await miniCall({ action: "pay", event_id: eventId, no: bk.pms_ref, amount });
+  return { ok: r.result === "confirmed", result: String(r.result ?? r.error ?? "pms_error") };
+}
 const NOT_READY = { ok: false, reason: "pms_not_connected",
   note: "예약 시스템이 아직 연결되지 않음. 빈 방 확인·예약을 약속하지 말고, 원하는 날짜·인원·연락처만 받아 사장님께 전달한다고 안내한 뒤 report_call(callback)로 남길 것." };
 const PMS_ADAPTERS: Record<string, PmsAdapter> = {
@@ -323,6 +372,7 @@ const PMS_ADAPTERS: Record<string, PmsAdapter> = {
       available: await pmsAvailability(sb, code, checkin, nights, guests) }),
     hold: pmsHold,
   },
+  mini: { availability: miniAvailability, hold: miniHold, confirm: miniConfirm },
   jeongon: {
     // TODO(정온 API 연결): 인증 정보는 Supabase 비밀값(PMS_JEONGON_*)에서 읽고, 빈 방 조회·예약 생성(결제 대기)을 호출
     availability: async () => NOT_READY,
@@ -471,6 +521,28 @@ Deno.serve(async (req: Request) => {
     .select("code,name,unit,labels,admin_code,admin_hash,admin_fails,admin_locked_until").eq("code", code).maybeSingle();
   if (!shop) return json({ error: "forbidden" }, 403);
 
+  // ---- 테스트 호텔 전용 시험 창구: 미니 PMS(pms=mini)로 설정된 가게에서만 동작. AI가 통화 중 받는 도구 결과를 그대로 돌려줌
+  if (action === "mini_probe") {
+    const { data: ps } = await sb.from("cc_settings").select("pms").eq("shop_code", code).maybeSingle();
+    if (ps?.pms !== "mini") return json({ error: "forbidden" }, 403);
+    const pms = PMS_ADAPTERS.mini, step = str(body.step, 10);
+    const checkin = str(body.checkin, 10), nights = int(body.nights, 1, 14, 1), guests = int(body.guests, 1, 30, 2);
+    if (step === "avail") return json({ ok: true, tool: "check_availability", result: isDate(checkin) ? await pms.availability(sb, code, checkin, nights, guests) : { ok: false, reason: "bad_date" } });
+    if (step === "hold") {
+      const args = { room_id: int(body.room_id, 1, 1e12, 0), checkin, nights, guests, guest_name: str(body.guest_name, 30), phone: "" };
+      return json({ ok: true, tool: "hold_room", result: isDate(checkin) && args.room_id ? await pms.hold(sb, code, args, "ko") : { ok: false, reason: "bad_args" } });
+    }
+    if (step === "pay") {   // 입금 자동 확인과 같은 순서: PMS 확정 성공 → 콜센터 예약 확정
+      const { data: bk } = await sb.from("cc_bookings").select("id,status,total,pms_ref").eq("id", str(body.booking_id, 40)).eq("shop_code", code).maybeSingle();
+      if (!bk) return json({ ok: false, reason: "not_found" });
+      const pc = await pms.confirm!(bk, str(body.event_id, 60) || "probe-" + bk.id, int(body.amount, 0, 1e9, bk.total));
+      if (pc.ok && bk.status === "hold") await sb.from("cc_bookings").update({ status: "paid", hold_until: null }).eq("id", bk.id);
+      const { data: after } = await sb.from("cc_bookings").select("status").eq("id", bk.id).maybeSingle();
+      return json({ ok: true, pms: pc, cc_status: after?.status });
+    }
+    return json({ error: "step" }, 400);
+  }
+
   // ---- 통화 중 도구 호출 / 통화 종료 : 통화 시작 때 받은 세션 값으로 확인 (매번 비밀번호 확인하지 않음)
   if (action === "tool" || action === "end") {
     const callId = str(body.callId, 40);
@@ -519,7 +591,7 @@ Deno.serve(async (req: Request) => {
     } else if (name === "send_payment_info") {
       const bid = str(a.booking_id, 40) || call.booking_id;
       const { data: bk } = await sb.from("cc_bookings")
-        .select("id,status,checkin,nights,guests,guest_name,total,hold_until,phone,lang,cc_rooms(name)")
+        .select("id,status,checkin,nights,guests,guest_name,total,hold_until,phone,lang,pms_ref,pms_blocked,cc_rooms(name)")
         .eq("id", bid).eq("shop_code", code).maybeSingle();
       const { data: st } = await sb.from("cc_settings").select("pay_bank,pay_account,pay_holder,pay_note").eq("shop_code", code).maybeSingle();
       const phone = str(a.phone, 20).replace(/[^0-9+]/g, "") || bk?.phone || "";
@@ -537,7 +609,7 @@ Deno.serve(async (req: Request) => {
         result = { ok: false, reason: "no_phone", note: "문자를 받을 휴대폰 번호가 없음. 번호를 다시 물어보고 숫자를 한 번 따라 읽어 확인한 뒤 같은 도구를 다시 호출(phone 인자에 번호)." };
       } else {
         const { count: nn } = await sb.from("cc_nights").select("night", { count: "exact", head: true }).eq("booking_id", bk.id);
-        const blocked = (nn ?? 0) > 0;
+        const blocked = (nn ?? 0) > 0 || (bk as any).pms_blocked === true;   // 외부 PMS가 방을 잡은 경우
         const t = payText(shop.name, st, bk, blocked);
         const useKr = !bk.lang || String(bk.lang).toLowerCase().startsWith("ko");
         const text = useKr ? t.kr : t.en;
@@ -621,7 +693,7 @@ Deno.serve(async (req: Request) => {
       if (de) return json({ ok: true, dup: true });
       await sb.from("cc_deposits").delete().eq("shop_code", code).lt("created_at", new Date(Date.now() - 7 * 86400_000).toISOString());
       const since = new Date(Date.now() - 36 * 3600_000).toISOString();
-      const sel = "id,status,room_id,checkin,nights,guests,guest_name,total,phone,lang,created_at,cc_rooms(name)";
+      const sel = "id,status,room_id,checkin,nights,guests,guest_name,total,phone,lang,created_at,pms_ref,cc_rooms(name)";
       const same = (n: string, t: string) => n.length >= 2 && t.length >= 2 && (n === t || n.startsWith(t) || t.startsWith(n));
       const nameHit = (b: any) => { const n = String(b.guest_name ?? "").replace(/\s+/g, ""); return !!n && names.some((t) => same(n, t)); };
       // 이름이 같은 기존 예약 전부(대기·확정·최근 취소) — 금액·객실·날짜·상태를 비교하려고 모음
@@ -650,7 +722,7 @@ Deno.serve(async (req: Request) => {
       // 방이 막혀 있지 않았던 접수(야간)·만료된 접수는 지금도 그 방이 비어 있어야 확정
       const last = addDays(bk.checkin, bk.nights - 1);
       const { data: mine } = await sb.from("cc_nights").select("night").eq("booking_id", bk.id);
-      if (!(mine ?? []).length) {
+      if (!bk.pms_ref && !(mine ?? []).length) {
         const { data: busy } = await sb.from("cc_nights").select("night").eq("room_id", bk.room_id).gte("night", bk.checkin).lte("night", last).limit(1);
         if ((busy ?? []).length) {
           await sb.from("cc_deposits").update({ status: "conflict", booking_id: bk.id }).eq("id", did);
@@ -663,6 +735,14 @@ Deno.serve(async (req: Request) => {
           await sb.from("cc_deposits").update({ status: "conflict", booking_id: bk.id }).eq("id", did);
           await notifyOnce(sb, code, `[입금 확인·방 없음] ${bk.guest_name} ${label} 입금됐지만 ${rn} ${bk.checkin}에 이미 다른 예약이 있습니다 · 손님께 연락하세요`);
           return json({ ok: true, matched: true, conflict: true });
+        }
+      }
+      if (bk.pms_ref) {   // 외부 PMS 예약: PMS가 확정해야만 확정 (PMS가 만료·방 충돌로 거절하면 사장님 확인으로 넘김)
+        const pc = await (await getPms(sb, code)).confirm?.(bk, "dep-" + did, amount);
+        if (!pc || !pc.ok) {
+          await sb.from("cc_deposits").update({ status: "pms_" + (pc?.result ?? "none").slice(0, 20), booking_id: bk.id }).eq("id", did);
+          await notifyOnce(sb, code, `[입금 확인 필요·PMS 확정 안 됨] ${bk.guest_name} ${label} 입금됐지만 PMS(${bk.pms_ref})가 확정하지 않았습니다(${pc?.result ?? "연결 없음"}) · 방 상태를 확인하고 손님께 연락하세요`);
+          return json({ ok: true, matched: true, pms: pc?.result ?? "none" });
         }
       }
       await sb.from("cc_bookings").update({ status: "paid", hold_until: null }).eq("id", bk.id);
@@ -1062,7 +1142,7 @@ Deno.serve(async (req: Request) => {
   // 연습장: 결제 완료 처리 → 예약 확정 + 헤이콜 1회 알림
   if (action === "pay" || action === "cancel") {
     const bid = str(body.bookingId, 40);
-    const { data: bk } = await sb.from("cc_bookings").select("id,status,checkin,nights,guests,guest_name,total,cc_rooms(name)")
+    const { data: bk } = await sb.from("cc_bookings").select("id,status,checkin,nights,guests,guest_name,total,pms_ref,cc_rooms(name)")
       .eq("id", bid).eq("shop_code", code).maybeSingle();
     if (!bk) return json({ error: "not_found" }, 404);
     if (action === "cancel") {
@@ -1071,6 +1151,10 @@ Deno.serve(async (req: Request) => {
       return json({ ok: true });
     }
     if (bk.status !== "hold") return json({ error: "not_hold" }, 409);
+    if ((bk as any).pms_ref) {
+      const pc = await (await getPms(sb, code)).confirm?.(bk, "desk-" + bk.id, bk.total);
+      if (!pc || !pc.ok) return json({ error: "pms_not_confirmed", result: pc?.result ?? "none" }, 409);
+    }
     await sb.from("cc_bookings").update({ status: "paid", hold_until: null }).eq("id", bk.id);
     const rn = (bk as any).cc_rooms?.name ?? "";
     const sent = await notifyOnce(sb, code,
