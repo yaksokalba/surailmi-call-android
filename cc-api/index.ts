@@ -827,7 +827,9 @@ Deno.serve(async (req: Request) => {
   if (action === "cc_say") {   // 카운터 → 지정한 직원 한 명(이름)에게 음성 문자 (알림 울림)
     const text = str(body.text, 120), to = str(body.to, 12);
     if (!text || !to) return json({ error: "bad" }, 400);
-    const r = await ccSendFull(sb, code, "req", `[카운터→${to}] ${text}`, undefined, to);
+    const { data: pl } = await sb.from("cc_phone_lang").select("lang").eq("shop_code", code).eq("name", to).maybeSingle();   // 받는 폰 언어가 정해져 있으면 번역 + 한국어 원문 병기
+    const tr = pl?.lang && LANG_NAME[pl.lang] ? await translate(text, pl.lang) : "";
+    const r = await ccSendFull(sb, code, "req", `[카운터→${to}] ${tr ? tr + " (한국어: " + text + ")" : text}`.slice(0, 600), undefined, to);
     return json({ ok: true, id: r.id, delivered: r.n });
   }
   if (action === "cc_translate") {   // 카운터 통역: 외국인 손님 ↔ 직원
@@ -851,7 +853,16 @@ Deno.serve(async (req: Request) => {
       sb.from("fcm_tokens").select("name").eq("shop_code", code), roleMap(sb, code)]);
     const cnt: Record<string, number> = {};
     for (const r of ft ?? []) if (r.name) cnt[r.name] = (cnt[r.name] ?? 0) + 1;
-    return json({ ok: true, phones: Object.keys(cnt).sort().map((n) => ({ name: n, count: cnt[n], role: roles[n] ?? "" })) });
+    const { data: pls } = await sb.from("cc_phone_lang").select("name,lang").eq("shop_code", code);
+    const lg: Record<string, string> = {}; for (const r of pls ?? []) lg[r.name] = r.lang;
+    return json({ ok: true, phones: Object.keys(cnt).sort().map((n) => ({ name: n, count: cnt[n], role: roles[n] ?? "", lang: lg[n] ?? "" })) });
+  }
+  if (action === "cc_setlang") {   // 관리자 비밀번호 필요. 빈 값 = 한국어(번역 안 함)
+    const name = str(body.name, 12), lang = str(body.lang, 5).toLowerCase();
+    if (!name || (lang && !LANG_NAME[lang])) return json({ error: "bad" }, 400);
+    if (!lang || lang === "ko") await sb.from("cc_phone_lang").delete().eq("shop_code", code).eq("name", name);
+    else await sb.from("cc_phone_lang").upsert({ shop_code: code, name, lang, updated_at: new Date().toISOString() }, { onConflict: "shop_code,name" });
+    return json({ ok: true });
   }
   if (action === "cc_setrole") {
     const name = str(body.name, 12), role = body.role === "reserve" ? "reserve" : body.role === "guest" ? "guest" : "";

@@ -122,6 +122,16 @@ await call({ action: "cc_chat_list", admin: "pw1234pw" }); assert.ok(!DB.cc_chat
   for (let i = 0; i < 5; i++) await call({ action: "qr_ai", t: t1, pw: "9999", q: "x", lang: "en" });
   r = await call({ action: "qr_ai", t: t1, pw: "7788", q: "wifi?", lang: "en" }); assert.equal(r.s, 429, "5번 틀리면 잠김");
   DB.cc_settings.forEach((x) => { x.ai_locked_until = null; });
+  // 폰별 받는 언어: 베트남어 폰에는 번역 + 한국어 원문, 언어 미지정 폰에는 원문만
+  r = await call({ action: "cc_setlang", name: "응우옌", lang: "vi" }); assert.equal(r.s, 403, "언어 지정은 비밀번호 필요");
+  r = await call({ action: "cc_setlang", admin: "pw1234pw", name: "응우옌", lang: "xx" }); assert.equal(r.s, 400);
+  r = await call({ action: "cc_setlang", admin: "pw1234pw", name: "응우옌", lang: "vi" }); assert.equal(r.s, 200);
+  r = await call({ action: "cc_say", admin: "pw1234pw", to: "응우옌", text: "청소 부탁해요" }); assert.equal(r.s, 200);
+  { const m = DB.cc_msgs.filter((x) => x.text.startsWith("[카운터→응우옌]")).pop(); assert.ok(m.text.includes("[번역]청소 부탁해요") && m.text.includes("(한국어: 청소 부탁해요)"), "번역+원문 병기: " + m.text); }
+  r = await call({ action: "cc_say", admin: "pw1234pw", to: "김씨", text: "청소 부탁해요" }); assert.equal(r.s, 200);
+  { const m = DB.cc_msgs.filter((x) => x.text.startsWith("[카운터→김씨]")).pop(); assert.equal(m.text, "[카운터→김씨] 청소 부탁해요", "언어 없으면 원문만"); }
+  r = await call({ action: "cc_setlang", admin: "pw1234pw", name: "응우옌", lang: "" }); assert.equal(r.s, 200);
+  assert.equal((DB.cc_phone_lang ?? []).length, 0, "한국어로 되돌리면 삭제");
   r = await call({ action: "cc_translate", admin: "pw1234pw", text: "안녕하세요", to: "en" }); assert.equal(r.d.out, "[번역]안녕하세요");
   r = await call({ action: "cc_translate", admin: "pw1234pw", text: "hi", to: "xx" }); assert.equal(r.s, 400);
   r = await call({ action: "cc_translate", text: "hi", to: "ko" }); assert.equal(r.s, 403, "통역은 등록 기기·비밀번호 필요");
