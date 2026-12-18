@@ -51,7 +51,7 @@ export function createBridge(cfg, log = (...a) => console.log(ts(), ...a)) {
       this.inAcc = []; this.inN = 0;
       this.outBuf = Buffer.alloc(0); this.t0 = 0; this.sent = 0;
       this.ws = null; this.ready = false; this.done = false;
-      this.reported = false; this.hangAfterTurn = false; this.lang = "";
+      this.reported = false; this.hangAfterTurn = false; this.askMore = false; this.moreTimer = null; this.lang = "";
       this.startedAt = Date.now();
       const d = normPhone(this.meta.from);
       this.callerNum = isMobile(d) ? d : "";
@@ -116,7 +116,8 @@ export function createBridge(cfg, log = (...a) => console.log(ts(), ...a)) {
       }
       const sc = m.serverContent;
       if (sc) {
-        if (sc.interrupted) this.outBuf = Buffer.alloc(0);
+        if (sc.interrupted) { this.outBuf = Buffer.alloc(0); this.clearMoreTimer(); }
+        if (sc.inputTranscription && sc.inputTranscription.text && String(sc.inputTranscription.text).trim()) { this.clearMoreTimer(); this.askMore = false; }   // 손님이 말함 → 무응답 종료 취소
         if (sc.modelTurn && sc.modelTurn.parts) for (const p of sc.modelTurn.parts) {
           if (p.inlineData && p.inlineData.data) {
             const pcm24 = bytesToI16(unb64(p.inlineData.data));
@@ -126,9 +127,24 @@ export function createBridge(cfg, log = (...a) => console.log(ts(), ...a)) {
         if (sc.turnComplete) {
           if (this.outBuf.length % FRAME) this.outBuf = Buffer.concat([this.outBuf, Buffer.alloc(FRAME - (this.outBuf.length % FRAME))]);
           if (this.hangAfterTurn) this.hangWhenDrained();
+          else if (this.askMore) this.armMoreTimer();
         }
       }
       if (m.toolCall && m.toolCall.functionCalls) for (const fc of m.toolCall.functionCalls) this.runTool(fc);
+    }
+
+    // "더 문의하실 게 없으신가요?" 뒤 3초 무응답이면 AI에게 마무리를 시킴 (AI 말이 다 나간 뒤부터 3초)
+    clearMoreTimer() { if (this.moreTimer) { clearTimeout(this.moreTimer); this.moreTimer = null; } }
+    armMoreTimer() {
+      this.clearMoreTimer();
+      const wait = Math.ceil(this.outBuf.length / FRAME) * 20 + 3000;
+      this.moreTimer = setTimeout(() => {
+        this.moreTimer = null;
+        if (this.done || !this.askMore || this.hangAfterTurn || !this.ws || this.ws.readyState !== 1) return;
+        this.askMore = false;
+        log("call", this.tag(), "손님 3초 무응답 → 마무리");
+        this.ws.send(JSON.stringify({ clientContent: { turns: [{ role: "user", parts: [{ text: "(손님이 3초 동안 답이 없습니다. 더 문의가 없는 것으로 보고 report_call을 호출한 뒤 짧게 작별 인사를 하고 hang_up을 호출하세요.)" }] }], turnComplete: true } }));
+      }, wait);
     }
 
     // 말을 20ms 간격으로 한 조각씩 전화로 내보냄
@@ -164,8 +180,10 @@ export function createBridge(cfg, log = (...a) => console.log(ts(), ...a)) {
       }
       if (fc.name === "report_call") { this.reported = true; if (args.language) this.lang = String(args.language); }
       let res;
-      if (fc.name === "hang_up") {
-        res = { ok: true }; this.hangAfterTurn = true;
+      if (fc.name === "ask_more") {
+        res = { ok: true }; this.askMore = true;
+      } else if (fc.name === "hang_up") {
+        res = { ok: true }; this.hangAfterTurn = true; this.askMore = false; this.clearMoreTimer();
         this.hangTimer = setTimeout(() => this.finish("hang_up_timeout"), 8000);
       } else {
         try {
@@ -187,7 +205,7 @@ export function createBridge(cfg, log = (...a) => console.log(ts(), ...a)) {
     async finish(reason) {
       if (this.done) return;
       this.done = true;
-      clearTimeout(this.maxTimer); clearTimeout(this.hangTimer); clearInterval(this.pacer);
+      clearTimeout(this.maxTimer); clearTimeout(this.hangTimer); clearTimeout(this.moreTimer); clearInterval(this.pacer);
       try { this.ws && this.ws.close(); } catch { /* */ }
       const sec = Math.round((Date.now() - this.startedAt) / 1000);
       const st = this.start;
