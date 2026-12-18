@@ -184,4 +184,42 @@ r = await call({ action: "qr_info", t: t1 }); assert.equal(r.s, 403, "옛 열쇠
 r = await call({ action: "cc_qr_room", admin: "pw1234pw", room_id: 2, op: "off" });
 r = await call({ action: "qr_info", t: t2 }); assert.equal(r.s, 403, "끈 객실은 막힘");
 r = await call({ action: "cc_qr_room", admin: "x", room_id: 2, op: "on" }); assert.equal(r.s, 403);
+
+// 입금 문자 자동 확인: 예약폰이 보낸 금액·이름 ↔ 입금 대기 예약
+{
+  DB.fcm_tokens = [{ shop_code: "p1", token: "tk-res", name: "조영화" }, { shop_code: "p1", token: "tk-guest", name: "투숙" }];
+  DB.cc_roles = [{ shop_code: "p1", name: "조영화", role: "reserve" }, { shop_code: "p1", name: "투숙", role: "guest" }];
+  DB.cc_bookings = []; DB.cc_nights = []; DB.cc_sms = []; DB.cc_deposits = [];
+  const room = { id: 6, name: "108동" };
+  const mk = (o) => ({ id: "b" + Math.random().toString(36).slice(2, 8), shop_code: "p1", room_id: 6, checkin: "2026-12-24", nights: 1, guests: 4, total: 210000, status: "hold", lang: "ko", phone: "01012345678", created_at: new Date().toISOString(), cc_rooms: room, ...o });
+  const b1 = mk({ guest_name: "조영화" }); DB.cc_bookings.push(b1);
+  const dep = (o) => call({ action: "staff_deposit", token: "tk-res", id: "d" + Math.random().toString(36).slice(2, 8), amount: 210000, names: ["조영화"], ...o });
+  let d = await call({ action: "staff_deposit", token: "엉터리", id: "x1", amount: 210000, names: ["조영화"] }); assert.equal(d.s, 403, "등록 안 된 폰");
+  d = await call({ action: "staff_deposit", token: "tk-guest", id: "x2", amount: 210000, names: ["조영화"] }); assert.equal(d.d.ignored, "not_reserve", "예약폰만");
+  assert.equal(b1.status, "hold");
+  d = await dep({ amount: 99999 }); assert.equal(d.d.matched, false); assert.equal(b1.status, "hold", "금액이 다르면 확정 안 함");
+  assert.ok(DB.cc_msgs.find((x) => x.text.startsWith("[입금 확인 필요]")), "대기 예약이 있는데 안 맞으면 알림");
+  d = await dep({ names: ["김철수"] }); assert.equal(d.d.matched, false); assert.equal(b1.status, "hold", "이름이 다르면 확정 안 함");
+  const sameId = "dup1";
+  d = await dep({ id: sameId }); assert.equal(d.d.matched, true); assert.equal(b1.status, "paid", "금액·이름 일치 → 자동 확정");
+  assert.equal(DB.cc_nights.filter((n) => n.booking_id === b1.id).length, 1, "방 막힘 기록(야간 접수 등으로 비어 있었으면 새로)");
+  assert.ok(DB.cc_msgs.find((x) => x.text.startsWith("[예약 확정] 입금 자동 확인")), "사장님께 알림");
+  assert.ok(DB.cc_sms.find((x) => x.booking_id === b1.id && x.text.includes("예약이 확정되었습니다")), "손님께 확정 문자");
+  const smsN = DB.cc_sms.length;
+  d = await dep({ id: sameId }); assert.equal(d.d.dup, true); assert.equal(DB.cc_sms.length, smsN, "같은 문자 두 번 와도 한 번만 처리");
+  // 이름 일부(은행이 이름을 잘라 보냄) 일치 + 야간 접수(방 안 막힘, 만료로 취소된 건)
+  const b2 = mk({ guest_name: "주식회사대한상사", total: 150000, status: "canceled", checkin: "2026-12-30" }); DB.cc_bookings.push(b2);
+  d = await dep({ amount: 150000, names: ["주식회사대한"] }); assert.equal(d.d.matched, true); assert.equal(b2.status, "paid", "취소됐어도 36시간 안 입금이면 방이 비면 확정");
+  // 방이 이미 찼으면 확정하지 않고 알림
+  DB.cc_nights.push({ room_id: 6, night: "2026-12-31", booking_id: "other" });
+  const b3 = mk({ guest_name: "박민수", total: 180000, checkin: "2026-12-31" }); DB.cc_bookings.push(b3);
+  d = await dep({ amount: 180000, names: ["박민수"] }); assert.equal(d.d.conflict, true); assert.equal(b3.status, "hold");
+  assert.ok(DB.cc_msgs.find((x) => x.text.startsWith("[입금 확인·방 없음]")));
+  // 같은 이름·같은 금액 예약이 둘이면 자동 확정 안 함
+  const b4 = mk({ guest_name: "이영희", total: 100000, checkin: "2027-01-05" }), b5 = mk({ guest_name: "이영희", total: 100000, checkin: "2027-01-06" }); DB.cc_bookings.push(b4, b5);
+  d = await dep({ amount: 100000, names: ["이영희"] }); assert.equal(d.d.matched, false); assert.equal(b4.status, "hold"); assert.equal(b5.status, "hold");
+  // 상관없는 입금(대기 예약이 없을 때)은 조용히 무시
+  DB.cc_bookings.forEach((b) => { if (b.status === "hold") b.status = "canceled"; b.created_at = new Date(Date.now() - 40 * 3600e3).toISOString(); });
+  const nmsg = DB.cc_msgs.length; d = await dep({ amount: 777000, names: ["누군가"] }); assert.equal(d.d.matched, false); assert.equal(DB.cc_msgs.length, nmsg, "대기 예약이 없으면 알림 없음");
+}
 console.log("QR 시험 모두 통과");

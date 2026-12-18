@@ -49,9 +49,9 @@ class CcActivity : Activity() {
         status = TextView(this).apply { textSize = 13f; setTextColor(Color.GRAY); setPadding(0, dp(4), 0, dp(8)) }
         root.addView(status)
         smsBtn = Button(this).apply {
-            text = "⚠ 문자 보내기 권한 허용 (손님에게 계좌 안내를 보내려면 필요)"
+            text = "⚠ 문자 권한 허용 (계좌 안내 발송·입금 문자 자동 확인에 필요)"
             setBackgroundColor(Color.parseColor("#F5A623")); setTextColor(Color.BLACK)
-            setOnClickListener { requestPermissions(arrayOf(Manifest.permission.SEND_SMS, Manifest.permission.READ_PHONE_STATE), 7) }
+            setOnClickListener { requestPermissions(arrayOf(Manifest.permission.SEND_SMS, Manifest.permission.READ_PHONE_STATE, Manifest.permission.RECEIVE_SMS), 7) }
         }
         root.addView(smsBtn)
         root.addView(Button(this).apply { text = "새로고침"; setOnClickListener { load() } })
@@ -61,7 +61,8 @@ class CcActivity : Activity() {
     }
 
     private fun smsOk() = checkSelfPermission(Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED &&
-        checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
+        checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED &&
+        checkSelfPermission(Manifest.permission.RECEIVE_SMS) == PackageManager.PERMISSION_GRANTED
     override fun onResume() { super.onResume(); smsBtn.visibility = if (smsOk()) android.view.View.GONE else android.view.View.VISIBLE; ui.post(poll) }
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, res: IntArray) {
         super.onRequestPermissionsResult(code, perms, res)

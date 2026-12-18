@@ -44,6 +44,13 @@ object CcApi {
             .put("token", Prefs.token(c)).put("id", id).put("ok", ok).put("err", err))
     }
 
+    /** 입금 문자에서 뽑은 금액·이름을 서버로. 성공하면 true (이미 처리한 문자여도 true) */
+    fun deposit(c: Context, id: String, amount: Long, names: List<String>): Boolean {
+        val r = post(JSONObject().put("action", "staff_deposit").put("code", Prefs.code(c))
+            .put("token", Prefs.token(c)).put("id", id).put("amount", amount).put("names", org.json.JSONArray(names)))
+        return r != null && !r.has("_fail")
+    }
+
     fun inbox(c: Context): JSONObject? =
         post(JSONObject().put("action", "staff_inbox").put("code", Prefs.code(c)).put("token", Prefs.token(c)))
 

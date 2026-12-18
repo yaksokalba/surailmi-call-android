@@ -25,6 +25,7 @@ class Q {
     const tab = (DB[this.t] = DB[this.t] || []);
     const match = (r) => this.f.every((fn) => fn(r));
     if (this.mode === "insert") {
+      if (this.t === "cc_deposits" && tab.some((r) => r.id === this.vals.id)) return { data: null, error: { message: "duplicate key" } };
       const rows = (Array.isArray(this.vals) ? this.vals : [this.vals]).map((v) => ({ id: seq++, created_at: new Date().toISOString(), ...v }));
       rows.forEach((r) => tab.push(r));
       return { data: this.one ? rows[0] : rows, error: null };

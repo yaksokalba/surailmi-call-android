@@ -303,8 +303,8 @@ function payText(shopName: string, st: any, bk: any, blocked = true): { kr: stri
   const acct = `${st.pay_bank} ${st.pay_account} (${st.pay_holder})`;
   const note = st.pay_note ? `\n${st.pay_note}` : "";
   return {
-    kr: `[${shopName}] ${bk.guest_name ? bk.guest_name + "님 " : ""}예약 결제 안내\n${room} / ${bk.checkin} / ${bk.nights}박 / ${bk.guests}명\n결제 금액: ${bk.total ? won(bk.total) : "확인 후 안내"}\n입금 계좌: ${acct}\n${until ? until + "까지 " : ""}입금해 주시면 사장님이 확인한 뒤 예약 확정 문자를 드립니다.${blocked ? "" : "\n※ 야간(21시~9시) 접수 건은 방을 미리 잡아두지 않아, 사장님이 확인하는 시점에 방이 남아 있어야 확정됩니다."}${note}`,
-    en: `[${shopName}] Payment info\n${room} / check-in ${bk.checkin} / ${bk.nights} night(s) / ${bk.guests} guest(s)\nAmount: ${bk.total ? bk.total.toLocaleString("en-US") + " KRW" : "to be confirmed"}\nBank transfer to: ${acct}\n${until ? "Please pay by " + until + " (KST). " : ""}The owner will send a confirmation once the deposit is verified.${blocked ? "" : " (Night requests, 21:00-09:00, do not hold the room; it must still be available when the owner checks.)"}`,
+    kr: `[${shopName}] ${bk.guest_name ? bk.guest_name + "님 " : ""}예약 결제 안내\n${room} / ${bk.checkin} / ${bk.nights}박 / ${bk.guests}명\n결제 금액: ${bk.total ? won(bk.total) : "확인 후 안내"}\n입금 계좌: ${acct}\n${until ? until + "까지 " : ""}입금자명은 '${bk.guest_name || "예약자"}'(으)로 입금해 주세요. 입금이 확인되면 예약 확정 문자를 드립니다.${blocked ? "" : "\n※ 야간(21시~9시) 접수 건은 방을 미리 잡아두지 않아, 사장님이 확인하는 시점에 방이 남아 있어야 확정됩니다."}${note}`,
+    en: `[${shopName}] Payment info\n${room} / check-in ${bk.checkin} / ${bk.nights} night(s) / ${bk.guests} guest(s)\nAmount: ${bk.total ? bk.total.toLocaleString("en-US") + " KRW" : "to be confirmed"}\nBank transfer to: ${acct}\n${until ? "Please pay by " + until + " (KST). " : ""}Please use \"${bk.guest_name || "the booker's name"}\" as the depositor name. We will send a confirmation once the deposit is verified.${blocked ? "" : " (Night requests, 21:00-09:00, do not hold the room; it must still be available when the owner checks.)"}`,
   };
 }
 
@@ -486,7 +486,7 @@ Deno.serve(async (req: Request) => {
       if (bk && nm && nm !== bk.guest_name) { await sb.from("cc_bookings").update({ guest_name: nm }).eq("id", bk.id); (bk as any).guest_name = nm; }
       if (!bk || bk.status !== "hold") result = { ok: false, reason: "no_hold" };
       else if (!bk.guest_name && a.method !== "card") {
-        result = { ok: false, reason: "no_name", note: "계좌 안내 문자를 보내기 전에 입금자명으로 쓸 손님 성함을 물어보고, guest_name 인자에 넣어 같은 도구를 다시 호출." };
+        result = { ok: false, reason: "no_name", note: "계좌 안내 문자를 보내기 전에 '계좌이체하실 때 입금하시는 분의 성함이 어떻게 되나요?'라고 입금자명을 물어보고(예약자와 달라도 실제 입금할 분 이름), guest_name 인자에 넣어 같은 도구를 다시 호출." };
       }
       else if (a.method === "card") {
         result = { ok: false, reason: "card_not_ready", note: "카드결제 링크는 아직 준비 중. 계좌이체 문자로 안내할 것." };
@@ -502,10 +502,10 @@ Deno.serve(async (req: Request) => {
         const text = useKr ? t.kr : t.en;
         await sb.from("cc_bookings").update({ payment_sent: true, phone, payment_text: t.kr + "\n\n" + t.en }).eq("id", bk.id);
         const sent = await (await getSmsSender(sb, code))(sb, code, bk.id, phone, text);
-        await notifyOnce(sb, code, `[입금 확인 요청] ${(bk as any).cc_rooms?.name ?? ""} ${bk.checkin} ${bk.nights}박 ${bk.guests}명 ${bk.guest_name ?? ""} ${phone} ${bk.total ? won(bk.total) : ""} · ${blocked ? "방 잡음 ~" + (bk.hold_until ? kstClock(bk.hold_until) : "") : "야간이라 방 안 잡음"} · ${sent.ok ? "손님에게 계좌 안내 문자 발송 요청함" : "문자 발송 불가(예약폰 없음)"} · 통장 입금을 확인한 뒤 PMS에 직접 등록하고 손님께 확정 연락하세요`);
+        await notifyOnce(sb, code, `[입금 확인 요청] ${(bk as any).cc_rooms?.name ?? ""} ${bk.checkin} ${bk.nights}박 ${bk.guests}명 ${bk.guest_name ?? ""} ${phone} ${bk.total ? won(bk.total) : ""} · ${blocked ? "방 잡음 ~" + (bk.hold_until ? kstClock(bk.hold_until) : "") : "야간이라 방 안 잡음"} · ${sent.ok ? "손님에게 계좌 안내 문자 발송 요청함" : "문자 발송 불가(예약폰 없음)"} · 입금 문자가 오면 자동으로 확인·확정합니다 (자동 확인이 안 되면 통장을 확인하세요)`);
         result = sent.ok
           ? { ok: true, sms: "requested", total_text: bk.total ? won(bk.total) : "가격 미등록", pay_until: bk.hold_until ? kstClock(bk.hold_until) : "",
-              note: "결제 안내 문자를 손님 번호로 보냈다고 안내(계좌번호는 말로 부르지 말 것). 몇 분 내 도착하며 안 오면 다시 전화 달라고 안내. 사장님이 입금을 확인한 뒤 확정 문자를 드린다고 안내(방 잡기 여부는 hold_room 결과대로)." }
+              note: "결제 안내 문자를 손님 번호로 보냈다고 안내(계좌번호는 말로 부르지 말 것). 몇 분 내 도착하며 안 오면 다시 전화 달라고 안내. 입금이 확인되면 자동으로 확정 문자를 드린다고 안내(방 잡기 여부는 hold_room 결과대로). 입금자명은 말씀하신 성함으로 입금해야 자동 확인된다고 안내." }
           : { ok: false, reason: "sms_unavailable", note: "지금 문자를 보낼 수 없음. 사장님이 곧 따로 연락드려 결제 안내를 하겠다고 안내하고 계좌번호는 말하지 말 것." };
       }
     } else if (name === "guest_request") {
@@ -565,11 +565,66 @@ Deno.serve(async (req: Request) => {
   }
 
   // ---- 직원용 콜센터 앱: 이 매장에 등록된 폰(푸시 주소)만 사용 가능
-  if (action === "staff_inbox" || action === "staff_ack" || action === "staff_smsclaim" || action === "staff_smsdone") {
+  if (action === "staff_inbox" || action === "staff_ack" || action === "staff_smsclaim" || action === "staff_smsdone" || action === "staff_deposit") {
     const token = typeof body.token === "string" ? body.token.slice(0, 400) : "";
     if (!token) return json({ error: "forbidden" }, 403);
     const { data: ft } = await sb.from("fcm_tokens").select("token").eq("shop_code", code).eq("token", token).maybeSingle();
     if (!ft) return json({ error: "not_registered" }, 403);
+    if (action === "staff_deposit") {   // 예약폰이 은행 입금 문자에서 뽑은 금액·이름으로 입금 대기 예약을 자동 확정
+      const { data: me0 } = await sb.from("fcm_tokens").select("name").eq("shop_code", code).eq("token", token).maybeSingle();
+      if ((await roleMap(sb, code))[me0?.name ?? ""] !== "reserve") return json({ ok: true, ignored: "not_reserve" });
+      const did = str(body.id, 64), amount = int(body.amount, 1000, 999_999_999, 0);
+      const names: string[] = (Array.isArray(body.names) ? body.names : []).slice(0, 10).map((x: unknown) => str(x, 20).replace(/\s+/g, "")).filter((x: string) => x.length >= 2);
+      if (!did || !amount) return json({ ok: true, ignored: "bad" });
+      const { error: de } = await sb.from("cc_deposits").insert({ id: did, shop_code: code, amount, name: names.join(" ").slice(0, 80) });
+      if (de) return json({ ok: true, dup: true });
+      await sb.from("cc_deposits").delete().eq("shop_code", code).lt("created_at", new Date(Date.now() - 7 * 86400_000).toISOString());
+      const since = new Date(Date.now() - 36 * 3600_000).toISOString();
+      const { data: cand } = await sb.from("cc_bookings")
+        .select("id,status,room_id,checkin,nights,guests,guest_name,total,phone,lang,created_at,cc_rooms(name)")
+        .eq("shop_code", code).eq("total", amount).in("status", ["hold", "canceled"]).gt("created_at", since).order("created_at", { ascending: false }).limit(20);
+      const same = (n: string, t: string) => n.length >= 2 && t.length >= 2 && (n === t || n.startsWith(t) || t.startsWith(n));
+      const hit = (cand ?? []).filter((b: any) => { const n = String(b.guest_name ?? "").replace(/\s+/g, ""); return n && names.some((t) => same(n, t)); });
+      const label = `${amount.toLocaleString("ko-KR")}원${names.length ? " (" + names.slice(0, 3).join(", ") + ")" : ""}`;
+      if (hit.length !== 1) {
+        const { count: pend } = await sb.from("cc_bookings").select("id", { count: "exact", head: true }).eq("shop_code", code).eq("status", "hold");
+        if ((hit.length > 1) || (pend ?? 0) > 0) {
+          await sb.from("cc_deposits").update({ status: hit.length > 1 ? "multi" : "nomatch" }).eq("id", did);
+          await notifyOnce(sb, code, `[입금 확인 필요] ${label} 입금됨 · ${hit.length > 1 ? "같은 조건의 예약이 여러 개라 자동 확정을 못 했습니다" : "일치하는 입금 대기 예약이 없습니다(이름·금액 확인)"} · 통장과 예약 목록을 확인하세요`);
+        } else await sb.from("cc_deposits").update({ status: "ignored" }).eq("id", did);
+        return json({ ok: true, matched: false });
+      }
+      const bk: any = hit[0];
+      const rn = bk.cc_rooms?.name ?? "";
+      // 방이 막혀 있지 않았던 접수(야간)·만료된 접수는 지금도 그 방이 비어 있어야 확정
+      const last = addDays(bk.checkin, bk.nights - 1);
+      const { data: mine } = await sb.from("cc_nights").select("night").eq("booking_id", bk.id);
+      if (!(mine ?? []).length) {
+        const { data: busy } = await sb.from("cc_nights").select("night").eq("room_id", bk.room_id).gte("night", bk.checkin).lte("night", last).limit(1);
+        if ((busy ?? []).length) {
+          await sb.from("cc_deposits").update({ status: "conflict", booking_id: bk.id }).eq("id", did);
+          await notifyOnce(sb, code, `[입금 확인·방 없음] ${bk.guest_name} ${label} 입금됐지만 ${rn} ${bk.checkin} ${bk.nights}박은 이미 다른 예약이 있습니다 · 손님께 연락해 다른 객실 안내 또는 환불 처리하세요`);
+          return json({ ok: true, matched: true, conflict: true });
+        }
+        const rows = Array.from({ length: bk.nights }, (_, i) => ({ room_id: bk.room_id, night: addDays(bk.checkin, i), booking_id: bk.id }));
+        const { error: ne } = await sb.from("cc_nights").insert(rows);
+        if (ne) {
+          await sb.from("cc_deposits").update({ status: "conflict", booking_id: bk.id }).eq("id", did);
+          await notifyOnce(sb, code, `[입금 확인·방 없음] ${bk.guest_name} ${label} 입금됐지만 ${rn} ${bk.checkin}에 이미 다른 예약이 있습니다 · 손님께 연락하세요`);
+          return json({ ok: true, matched: true, conflict: true });
+        }
+      }
+      await sb.from("cc_bookings").update({ status: "paid", hold_until: null }).eq("id", bk.id);
+      await sb.from("cc_deposits").update({ status: "confirmed", booking_id: bk.id }).eq("id", did);
+      const useKr = !bk.lang || String(bk.lang).toLowerCase().startsWith("ko");
+      const ctext = useKr
+        ? `[${shop.name}] ${bk.guest_name}님 예약이 확정되었습니다.\n${rn} / ${bk.checkin} / ${bk.nights}박 / ${bk.guests}명\n입금 ${won(amount)} 확인했습니다. 방문을 기다리겠습니다.`
+        : `[${shop.name}] Your booking is confirmed.\n${rn} / check-in ${bk.checkin} / ${bk.nights} night(s) / ${bk.guests} guest(s)\nWe received your payment of ${amount.toLocaleString("en-US")} KRW. See you soon!`;
+      let sms = "문자 번호 없음";
+      if (bk.phone) { const r = await (await getSmsSender(sb, code))(sb, code, bk.id, bk.phone, ctext); sms = r.ok ? "손님께 확정 문자 발송 요청함" : "확정 문자 발송 불가"; }
+      await notifyOnce(sb, code, `[예약 확정] 입금 자동 확인 · ${rn} ${bk.checkin} ${bk.nights}박 ${bk.guests}명 ${bk.guest_name} ${won(amount)} · ${sms} · 정온PMS에는 직접 등록하세요`);
+      return json({ ok: true, matched: true, booking_id: bk.id });
+    }
     if (action === "staff_inbox") {
       await sb.from("cc_msgs").delete().eq("shop_code", code).lt("created_at", new Date(Date.now() - 7 * 86400_000).toISOString());
       const { data: me } = await sb.from("fcm_tokens").select("name").eq("shop_code", code).eq("token", token).maybeSingle();
