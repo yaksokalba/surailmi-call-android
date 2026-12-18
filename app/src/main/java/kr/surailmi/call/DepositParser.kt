@@ -32,7 +32,10 @@ object DepositParser {
         if (amount < 1000) return null
         val names = ArrayList<String>()
         for (m in WORD.findAll(t)) {
-            val w = m.value
+            var w = m.value
+            if (w.endsWith("요") || w.endsWith("다")) continue
+            for (suf in listOf("님이", "님께", "님")) if (w.length > suf.length + 1 && w.endsWith(suf)) { w = w.removeSuffix(suf); break }
+            if (w == "원을" || w == "원이" || w.startsWith("입금")) continue
             if (STOP.any { it.equals(w, ignoreCase = true) }) continue
             if (STOP.any { w.startsWith(it) && it.length >= 2 && w.length - it.length <= 1 }) continue
             if (!names.contains(w)) names.add(w)
