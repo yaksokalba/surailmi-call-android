@@ -125,8 +125,14 @@ console.log("미니 PMS 어댑터 시험 모두 통과");
   // (2) 이름 일부 일치: '가나' 입금 ↔ '가나다' 예약 → 현재 정책은 자동 확정 (은행이 이름을 잘라 보내는 경우 대비). 결과만 기록
   const p2 = mk({ guest_name: "가나다", checkin: "2027-01-22", total: 151000 }); DB.cc_bookings.push(p2);
   d = await dep({ names: ["가나"], amount: 151000 });
-  console.log("  (2) 이름 일부 일치('가나'↔'가나다') 결과:", d.d.matched ? "자동 확정됨(현재 정책)" : "확정 안 함");
-  globalThis.__partialNameResult = d.d.matched;
+  assert.equal(d.d.matched, true); assert.equal(p2.status, "paid", "이름 일부 일치는 확정(사장님 결정)");
+  const pm = DB.cc_msgs.find((x) => x.text.startsWith("[예약 확정·이름 확인 필요]") && x.text.includes("'가나'") && x.text.includes("'가나다'"));
+  assert.ok(pm, "이름 일부 일치면 확정 알림에 확인 요청을 함께 보냄");
+  const before = DB.cc_msgs.length;
+  const p3 = mk({ guest_name: "정확해", checkin: "2027-01-25", total: 154000 }); DB.cc_bookings.push(p3);
+  d = await dep({ names: ["정확해"], amount: 154000 });
+  const okMsg = DB.cc_msgs.slice(before).find((x) => x.text.includes("정확해") && x.text.startsWith("[예약 확정]"));
+  assert.ok(okMsg && !okMsg.text.includes("이름 일부만"), "이름이 정확히 같으면 일반 확정 알림");
 
   // (3) 저장 실패 → 확정 문자 0건, 사장님께 알림
   const s3 = mk({ guest_name: "박저장", checkin: "2027-01-23", total: 152000 }); DB.cc_bookings.push(s3);
