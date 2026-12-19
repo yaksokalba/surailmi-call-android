@@ -9,6 +9,9 @@ import { Up2, Down3, bytesToI16, i16ToBytes, b64, unb64, normPhone, isMobile } f
 import { TOOLS, buildPrompt } from "./lib/prompt.mjs";
 
 const FRAME = 320; // 8kHz·16bit·20ms
+const VOICE_RMS = 800;        // 전화 음성 세기 기준(16bit). 이보다 크면 손님이 말하는 중으로 봄 (선로 잡음은 보통 100~300)
+const VOICE_HOLD_MS = 1200;   // 마지막 말소리 후 이 시간 안이면 '말하는 중'
+const MORE_MAX_DEFER_MS = 10000;   // 말소리 때문에 무응답 마무리를 미루는 최대 시간
 
 export function loadConfig(env = process.env) {
   return {
@@ -135,12 +138,17 @@ export function createBridge(cfg, log = (...a) => console.log(ts(), ...a)) {
 
     // "더 문의하실 게 없으신가요?" 뒤 3초 무응답이면 AI에게 마무리를 시킴 (AI 말이 다 나간 뒤부터 3초)
     clearMoreTimer() { if (this.moreTimer) { clearTimeout(this.moreTimer); this.moreTimer = null; } }
-    armMoreTimer() {
+    armMoreTimer(deferredMs = 0) {
       this.clearMoreTimer();
-      const wait = Math.ceil(this.outBuf.length / FRAME) * 20 + 3000;
+      const wait = deferredMs ? 1500 : Math.ceil(this.outBuf.length / FRAME) * 20 + 3000;
       this.moreTimer = setTimeout(() => {
         this.moreTimer = null;
         if (this.done || !this.askMore || this.hangAfterTurn || !this.ws || this.ws.readyState !== 1) return;
+        // 3초가 다 되기 직전에 손님이 말을 시작했는데 글자 변환이 아직 안 왔으면 끊지 않고 조금 더 기다림
+        if (Date.now() - (this.lastVoiceAt || 0) < VOICE_HOLD_MS && deferredMs < MORE_MAX_DEFER_MS) {
+          log("call", this.tag(), "무응답 마무리 보류: 손님 말소리 감지");
+          return this.armMoreTimer(deferredMs + 1500);
+        }
         this.askMore = false;
         log("call", this.tag(), "손님 3초 무응답 → 마무리");
         this.ws.send(JSON.stringify({ clientContent: { turns: [{ role: "user", parts: [{ text: "(손님이 3초 동안 답이 없습니다. 더 문의가 없는 것으로 보고 report_call을 호출한 뒤 짧게 작별 인사를 하고 hang_up을 호출하세요.)" }] }], turnComplete: true } }));
@@ -163,6 +171,8 @@ export function createBridge(cfg, log = (...a) => console.log(ts(), ...a)) {
     onPhoneAudio(buf) {
       if (!this.ready || this.done || !this.ws || this.ws.readyState !== 1) return;
       const up = this.up.process(bytesToI16(buf));
+      let sq = 0; for (let i = 0; i < up.length; i++) sq += up[i] * up[i];
+      if (up.length && Math.sqrt(sq / up.length) > VOICE_RMS) this.lastVoiceAt = Date.now();   // 글자 변환(STT)보다 먼저 말소리를 알아챔
       this.inAcc.push(up); this.inN += up.length;
       if (this.inN >= 640) {
         const all = new Int16Array(this.inN); let o = 0;

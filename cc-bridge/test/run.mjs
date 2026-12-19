@@ -126,6 +126,70 @@ async function scenario(name, from, expectPhone, expectPromptHas) {
   await bridge.stop(); sock.destroy(); gem.close(); apiSrv.close();
 }
 
+// ---------- "더 문의하실 게 없으신가요?" 뒤 3초 무응답 마무리 (자비스 요청: 3초 직전 발화 시 종료 취소)
+async function moreScenario(name, speakFromMs, speakForMs) {
+  const rec = { tTurn: 0, tNudge: 0 };
+  const apiSrv = http.createServer((req, res) => {
+    let d = ""; req.on("data", (c) => (d += c)); req.on("end", () => {
+      const b = JSON.parse(d); res.setHeader("Content-Type", "application/json");
+      if (b.action === "start") return res.end(JSON.stringify({ ok: true, token: "tok", ver: "v1beta", model: "m", callId: "c1", sess: "s1", name: "테스트", unit: "호", info: "", rooms: [], today: "2026-12-19" }));
+      res.end(JSON.stringify({ ok: true, result: { ok: true } }));
+    });
+  });
+  await new Promise((r) => apiSrv.listen(0, "127.0.0.1", r));
+  const sine = (n) => { const a = new Int16Array(n); for (let i = 0; i < n; i++) a[i] = Math.round(8000 * Math.sin(i / 10)); return Buffer.from(a.buffer).toString("base64"); };
+  const gem = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+  await new Promise((r) => gem.on("listening", r));
+  gem.on("connection", (ws) => {
+    ws.on("message", (raw) => {
+      const m = JSON.parse(raw.toString());
+      if (m.setup) ws.send(JSON.stringify({ setupComplete: {} }));
+      else if (m.clientContent) {
+        const t = m.clientContent.turns[0].parts[0].text;
+        if (t.includes("3초 동안 답이 없습니다")) { rec.tNudge = Date.now(); return; }
+        ws.send(JSON.stringify({ toolCall: { functionCalls: [{ id: "m1", name: "ask_more", args: {} }] } }));
+      } else if (m.toolResponse && m.toolResponse.functionResponses[0].name === "ask_more") {
+        ws.send(JSON.stringify({ serverContent: { modelTurn: { parts: [{ inlineData: { data: sine(4800), mimeType: "audio/pcm;rate=24000" } }] } } }));   // 0.2초 "더 문의하실 게 없으신가요?"
+        ws.send(JSON.stringify({ serverContent: { turnComplete: true } }));
+        rec.tTurn = Date.now();
+      }
+    });
+  });
+  const cfg = { ...loadConfig({}), api: `http://127.0.0.1:${apiSrv.address().port}`, key: "secret", audioPort: 0, metaPort: 0,
+    lines: { "07011112222": { code: "t", line: "reserve" } }, minReportSec: 0, geminiBase: `ws://127.0.0.1:${gem.address().port}` };
+  const bridge = createBridge(cfg, () => {});
+  const ports = await bridge.start();
+  const uuid = Buffer.from("fedcba9876543210fedcba9876543210", "hex");
+  const uid = [0, 4, 6, 8, 10].map((o, i) => uuid.subarray(o, [4, 6, 8, 10, 16][i]).toString("hex")).join("-");
+  await fetch(`http://127.0.0.1:${ports.metaPort}/meta?uid=${uid}&from=01012345678&did=07011112222`);
+  const sock = net.connect(ports.audioPort, "127.0.0.1");
+  await new Promise((r) => sock.on("connect", r));
+  sock.write(Buffer.concat([Buffer.from([0x01, 0, 16]), uuid])); sock.on("data", () => {});
+  const tone = Buffer.alloc(320); for (let i = 0; i < 160; i++) tone.writeInt16LE(Math.round(3000 * Math.sin(i / 5)), i * 2);
+  const quiet = Buffer.alloc(320); for (let i = 0; i < 160; i++) quiet.writeInt16LE(Math.round(150 * Math.sin(i / 3)), i * 2);   // 선로 잡음 수준
+  const hdr = Buffer.from([0x10, 320 >> 8, 320 & 255]);
+  const tick = setInterval(() => {
+    if (sock.destroyed) return;
+    const since = rec.tTurn ? Date.now() - rec.tTurn : -1;
+    const talking = speakFromMs != null && since >= speakFromMs && since < speakFromMs + speakForMs;
+    sock.write(Buffer.concat([hdr, talking ? tone : quiet]));
+  }, 20);
+  const t0 = Date.now();
+  while (!rec.tNudge && Date.now() - t0 < 15000) await wait(50);
+  clearInterval(tick);
+  const after = rec.tNudge - rec.tTurn;
+  await bridge.stop(); sock.destroy(); gem.close(); apiSrv.close();
+  return after;
+}
+{
+  const a = await moreScenario("무응답", null, 0);
+  assert.ok(a >= 3000 && a < 3800, "무응답이면 약 3초 뒤 마무리: " + a);
+  console.log("무응답 3초 마무리: 통과 (" + a + "ms)");
+  const b = await moreScenario("2.7초에 말 시작", 2700, 2000);
+  assert.ok(b >= 2700 + 2000, "말하는 중에는 마무리하지 않음: " + b);
+  console.log("3초 직전 발화 → 말하는 동안 마무리 보류: 통과 (말 끝난 뒤 " + (b - 4700) + "ms에 마무리)");
+}
+
 await scenario("휴대폰 발신번호", "+821012345678", "01012345678", ["끝 네 자리 5678", "caller"]);
 await scenario("번호 숨김", "anonymous", "", ["알 수 없거나 문자를 받을 수 없는"]);
 console.log("모든 시험 통과");

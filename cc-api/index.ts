@@ -256,7 +256,7 @@ async function cleanupHolds(sb: any, code: string) {
   const ids = (data ?? []).map((r: any) => r.id);
   if (ids.length) {
     await sb.from("cc_nights").delete().in("booking_id", ids);
-    await sb.from("cc_bookings").update({ status: "canceled" }).in("id", ids);
+    await sb.from("cc_bookings").update({ status: "canceled", canceled_by: "expire" }).in("id", ids);
   }
 }
 function priceOf(room: any, nights: number, guests: number): number {
@@ -316,6 +316,8 @@ type PmsAdapter = {
   hold: (sb: any, code: string, a: any, lang: string) => Promise<any>;
   // 입금 확인 후 PMS에 확정 요청 (같은 eventId 재전송은 PMS가 1회만 처리). 없으면 콜센터 표만 확정
   confirm?: (bk: any, eventId: string, amount: number) => Promise<{ ok: boolean; result: string }>;
+  // 예약 취소 (PMS가 환불 예정액·재고 해제를 처리). 없으면 콜센터 표만 취소
+  cancel?: (bk: any, agree?: number) => Promise<{ ok: boolean; result: string; refund_amount?: number; refund_status?: string; quote?: any }>;
 };
 // ---------------------------------------------------------------- 미니 PMS(테스트 호텔) 연결 — 가상 데이터 전용
 // 콜센터 객실(cc_rooms)과 미니 PMS 객실은 이름으로 짝지음. 재고·선점·확정 판단은 미니 PMS가 함(콜센터 cc_nights 안 씀)
@@ -359,6 +361,16 @@ async function miniHold(sb: any, code: string, a: any, lang: string) {
     note: plan.block ? `입금 확인 전까지 ${untilText}까지 방을 잡아둔다고 안내. 사장님이 입금을 확인한 뒤 확정 문자를 드린다고 안내.`
       : "지금은 밤(21~09시)이라 방을 잡아두지 않는다. 사장님이 아침에 확인하며 그 사이 다른 예약이 먼저 확정되면 이 요청은 어려울 수 있다고 솔직히 안내. 확정 전에는 예약 완료라고 말하지 않는다." };
 }
+// 취소: PMS가 정한 환불 예정액을 먼저 받고(quote), 그 금액에 동의한 것으로 취소. 재고 해제·환불은 PMS가 따로 처리
+async function miniCancel(bk: any, agree?: number) {
+  if (!bk.pms_ref) return { ok: false, result: "no_pms_ref" };
+  const q = await miniCall({ action: "quote", no: bk.pms_ref });
+  if (!q.ok) return { ok: false, result: String(q.reason ?? "quote_failed"), quote: q };
+  if (agree !== undefined && agree !== q.amount) return { ok: false, result: "quote_changed", quote: q };
+  const c = await miniCall({ action: "cancel", no: bk.pms_ref, agree: q.amount });
+  return { ok: !!c.ok, result: c.ok ? "canceled" : String(c.reason ?? "cancel_failed"), refund_amount: c.refund_amount ?? 0,
+    refund_status: c.refund?.status ?? c.refund_status ?? "none", quote: q };
+}
 async function miniConfirm(bk: any, eventId: string, amount: number) {
   if (!bk.pms_ref) return { ok: false, result: "no_pms_ref" };
   const r = await miniCall({ action: "pay", event_id: eventId, no: bk.pms_ref, amount });
@@ -372,7 +384,7 @@ const PMS_ADAPTERS: Record<string, PmsAdapter> = {
       available: await pmsAvailability(sb, code, checkin, nights, guests) }),
     hold: pmsHold,
   },
-  mini: { availability: miniAvailability, hold: miniHold, confirm: miniConfirm },
+  mini: { availability: miniAvailability, hold: miniHold, confirm: miniConfirm, cancel: miniCancel },
   jeongon: {
     // TODO(정온 API 연결): 인증 정보는 Supabase 비밀값(PMS_JEONGON_*)에서 읽고, 빈 방 조회·예약 생성(결제 대기)을 호출
     availability: async () => NOT_READY,
@@ -540,6 +552,14 @@ Deno.serve(async (req: Request) => {
       const { data: after } = await sb.from("cc_bookings").select("status").eq("id", bk.id).maybeSingle();
       return json({ ok: true, pms: pc, cc_status: after?.status });
     }
+    if (step === "cancel") {   // 카운터 취소와 같은 순서: PMS 취소(환불 예정액 동의) → 콜센터 직접 취소 표시
+      const { data: bk } = await sb.from("cc_bookings").select("id,status,total,pms_ref").eq("id", str(body.booking_id, 40)).eq("shop_code", code).maybeSingle();
+      if (!bk) return json({ ok: false, reason: "not_found" });
+      const pc = await pms.cancel!(bk, body.agree === undefined ? undefined : int(body.agree, 0, 1e9, -1));
+      if (pc.ok) await sb.from("cc_bookings").update({ status: "canceled", canceled_by: "staff", hold_until: null }).eq("id", bk.id);
+      const { data: after } = await sb.from("cc_bookings").select("status,canceled_by").eq("id", bk.id).maybeSingle();
+      return json({ ok: true, pms: pc, cc_status: after?.status, canceled_by: after?.canceled_by });
+    }
     return json({ error: "step" }, 400);
   }
 
@@ -693,14 +713,15 @@ Deno.serve(async (req: Request) => {
       if (de) return json({ ok: true, dup: true });
       await sb.from("cc_deposits").delete().eq("shop_code", code).lt("created_at", new Date(Date.now() - 7 * 86400_000).toISOString());
       const since = new Date(Date.now() - 36 * 3600_000).toISOString();
-      const sel = "id,status,room_id,checkin,nights,guests,guest_name,total,phone,lang,created_at,pms_ref,cc_rooms(name)";
+      const sel = "id,status,room_id,checkin,nights,guests,guest_name,total,phone,lang,created_at,pms_ref,canceled_by,cc_rooms(name)";
       const same = (n: string, t: string) => n.length >= 2 && t.length >= 2 && (n === t || n.startsWith(t) || t.startsWith(n));
       const nameHit = (b: any) => { const n = String(b.guest_name ?? "").replace(/\s+/g, ""); return !!n && names.some((t) => same(n, t)); };
       // 이름이 같은 기존 예약 전부(대기·확정·최근 취소) — 금액·객실·날짜·상태를 비교하려고 모음
       const { data: rel0 } = await sb.from("cc_bookings").select(sel).eq("shop_code", code).in("status", ["hold", "paid", "canceled"])
         .gt("checkin", addDays(kstToday(), -3)).order("created_at", { ascending: false }).limit(200);
       const related: any[] = (rel0 ?? []).filter((b: any) => (b.status !== "canceled" || b.created_at > since) && nameHit(b));
-      const hit = related.filter((b: any) => b.total === amount && (b.status === "hold" || b.status === "canceled"));
+      // 만료로 취소된 건은 방이 비면 다시 확정할 수 있지만, 사장님·직원이 직접 취소한 건은 자동으로 되살리지 않음(자비스 지적)
+      const hit = related.filter((b: any) => b.total === amount && (b.status === "hold" || (b.status === "canceled" && b.canceled_by !== "staff")));
       const label = `${amount.toLocaleString("ko-KR")}원${names.length ? " (" + names.slice(0, 3).join(", ") + ")" : ""}`;
       const stKr: Record<string, string> = { hold: "입금대기", paid: "확정", canceled: "취소" };
       const brief = (b: any) => `[${b.cc_rooms?.name ?? ""} ${b.checkin} ${b.nights}박 ${b.guest_name} ${b.total ? won(b.total) : "금액없음"} ${stKr[b.status] ?? b.status}]`;
@@ -711,6 +732,10 @@ Deno.serve(async (req: Request) => {
         let st = "ignored", msg = "";
         if (twin.length) { st = "twin"; msg = `[입금 확인 필요·동명이인?] ${label} 입금됨 · 같은 이름·같은 금액의 예약이 더 있어 자동 확정하지 않았습니다 · ${[hit[0], ...twin].slice(0, 3).map(brief).join(" ")} · 통장과 대조해 직접 확인하세요`; }
         else if (hit.length > 1) { st = "multi"; msg = `[입금 확인 필요] ${label} 입금됨 · 같은 조건의 예약이 여러 개라 자동 확정을 못 했습니다 · ${hit.slice(0, 3).map(brief).join(" ")} · 통장과 예약 목록을 확인하세요`; }
+        else if (related.some((b: any) => b.status === "canceled" && b.canceled_by === "staff" && b.total === amount)) {
+          const cb = related.find((b: any) => b.status === "canceled" && b.canceled_by === "staff" && b.total === amount);
+          st = "staff_canceled"; msg = `[입금 확인 필요·직접 취소된 예약] ${label} 입금됨 · 이미 직접 취소한 예약과 이름·금액이 같아 자동 확정하지 않았습니다 · ${brief(cb)} · 다시 예약할지, 환불할지 확인하세요`;
+        }
         else if (related.length) { st = "namedup"; msg = `[입금 확인 필요·동명이인?] ${label} 입금됨 · 이름은 같은데 금액·객실·날짜가 맞는 입금 대기 예약이 없어 자동 확정하지 않았습니다 · 같은 이름의 기존 예약: ${related.slice(0, 3).map(brief).join(" ")} · 동명이인이거나 금액이 달라진 입금일 수 있으니 확인하세요`; }
         else if ((pend ?? 0) > 0) { st = "nomatch"; msg = `[입금 확인 필요] ${label} 입금됨 · 일치하는 입금 대기 예약이 없습니다(이름·금액 확인) · 통장과 예약 목록을 확인하세요`; }
         await sb.from("cc_deposits").update({ status: st }).eq("id", did);
@@ -745,7 +770,13 @@ Deno.serve(async (req: Request) => {
           return json({ ok: true, matched: true, pms: pc?.result ?? "none" });
         }
       }
-      await sb.from("cc_bookings").update({ status: "paid", hold_until: null }).eq("id", bk.id);
+      const { data: upd, error: ue } = await sb.from("cc_bookings").update({ status: "paid", hold_until: null })
+        .eq("id", bk.id).eq("status", bk.status).select("id");
+      if (ue || !upd || upd.length !== 1) {   // 저장 실패·이미 다른 입금으로 처리됨 → 확정 문자 보내지 않음
+        await sb.from("cc_deposits").update({ status: ue ? "db_error" : "race", booking_id: bk.id }).eq("id", did);
+        if (ue) await notifyOnce(sb, code, `[입금 확인 필요·저장 실패] ${bk.guest_name} ${label} 입금을 확인했지만 예약 확정 저장에 실패했습니다${bk.pms_ref ? "(PMS " + bk.pms_ref + "는 확정됨)" : ""} · 손님께 확정 문자는 보내지 않았습니다 · 예약 목록을 확인하세요`);
+        return json({ ok: true, matched: true, saved: false });
+      }
       await sb.from("cc_deposits").update({ status: "confirmed", booking_id: bk.id }).eq("id", did);
       const useKr = !bk.lang || String(bk.lang).toLowerCase().startsWith("ko");
       const ctext = useKr
@@ -1146,9 +1177,14 @@ Deno.serve(async (req: Request) => {
       .eq("id", bid).eq("shop_code", code).maybeSingle();
     if (!bk) return json({ error: "not_found" }, 404);
     if (action === "cancel") {
+      let pc: any = null;
+      if ((bk as any).pms_ref) {   // 외부 PMS 예약은 PMS에서 먼저 취소(환불 예정액 동의 포함). 실패하면 콜센터도 취소하지 않음
+        pc = await (await getPms(sb, code)).cancel?.(bk, body.agree === undefined ? undefined : int(body.agree, 0, 1e9, -1));
+        if (!pc || !pc.ok) return json({ error: "pms_not_canceled", result: pc?.result ?? "none", quote: pc?.quote }, 409);
+      }
       await sb.from("cc_nights").delete().eq("booking_id", bk.id);
-      await sb.from("cc_bookings").update({ status: "canceled" }).eq("id", bk.id);
-      return json({ ok: true });
+      await sb.from("cc_bookings").update({ status: "canceled", canceled_by: "staff", hold_until: null }).eq("id", bk.id);
+      return json({ ok: true, pms: pc });
     }
     if (bk.status !== "hold") return json({ error: "not_hold" }, 409);
     if ((bk as any).pms_ref) {

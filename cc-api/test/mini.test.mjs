@@ -87,4 +87,61 @@ assert.equal(DB.cc_nights.length, 0);
 M.bookings["TH-X"].status = "hold";
 r = await call({ action: "staff_deposit", token: "tk", id: "sms2", amount: 220000, names: ["홍길동"] });
 assert.equal(r.d.matched, true); assert.equal(bD.status, "paid"); assert.ok(M.events.has("dep-sms2"));
+// 취소: PMS가 환불 예정액을 주고 그 금액으로 취소 → 콜센터는 '직접 취소'로 표시
+M.bookings["TH-C"] = { no: "TH-C", status: "confirmed", total: 220000 };
+const origFetch = globalThis.fetch;
+globalThis.fetch = async (url, init) => {
+  const b = JSON.parse(init.body);
+  if (String(url).includes("mini-pms") && b.action === "quote") return { ok: true, json: async () => ({ ok: true, pct: 100, amount: 220000 }) };
+  if (String(url).includes("mini-pms") && b.action === "cancel") { M.calls.push(b); return { ok: true, json: async () => ({ ok: true, refund_amount: b.agree, refund: { status: "done" } }) }; }
+  return origFetch(url, init);
+};
+DB.cc_bookings.push({ id: "bc1", shop_code: "t1", room_id: 501, checkin: "2027-01-10", nights: 1, guests: 2, guest_name: "취소손님", total: 220000, status: "paid", pms_ref: "TH-C", created_at: new Date().toISOString() });
+r = await call({ action: "mini_probe", step: "cancel", booking_id: "bc1" });
+assert.equal(r.d.pms.ok, true); assert.equal(r.d.pms.refund_amount, 220000); assert.equal(r.d.cc_status, "canceled"); assert.equal(r.d.canceled_by, "staff");
+assert.equal(M.calls.at(-1).agree, 220000, "환불 예정액에 동의한 금액으로 취소 요청");
+r = await call({ action: "mini_probe", step: "cancel", booking_id: "bc1", agree: 1000 });
+assert.equal(r.d.pms.result, "quote_changed", "예정액과 다른 동의 금액이면 취소 안 함");
+globalThis.fetch = origFetch;
 console.log("미니 PMS 어댑터 시험 모두 통과");
+
+// ---------- 자비스 v23 지적 시험 (운영 흐름: fake PMS 가게 p1)
+{
+  DB.fcm_tokens.push({ shop_code: "p1", token: "tp", name: "예약폰" }); DB.cc_roles.push({ shop_code: "p1", name: "예약폰", role: "reserve" });
+  const room = { name: "108동" };
+  const mk = (o) => ({ id: "j" + Math.random().toString(36).slice(2, 8), shop_code: "p1", room_id: 6, checkin: "2027-01-20", nights: 1, guests: 2, total: 150000, status: "hold", lang: "ko", phone: "01011112222", created_at: new Date().toISOString(), cc_rooms: room, ...o });
+  const dep = (o) => call({ action: "staff_deposit", token: "tp", id: "jd" + Math.random().toString(36).slice(2, 8), amount: 150000, ...o }, "p1");
+  const smsFor = (b) => DB.cc_sms.filter((x) => x.booking_id === b.id && String(x.text).includes("확정되었습니다")).length;
+
+  // (1) 직접 취소 후 늦게 온 입금 → 되살리지 않음 / 만료 취소는 방이 비면 확정(기존 정책)
+  const c1 = mk({ guest_name: "김직접", status: "canceled", canceled_by: "staff" }); DB.cc_bookings.push(c1);
+  let d = await dep({ names: ["김직접"] });
+  assert.equal(d.d.matched, false); assert.equal(c1.status, "canceled", "직접 취소한 예약은 입금이 와도 자동 확정 안 함"); assert.equal(smsFor(c1), 0);
+  assert.ok(DB.cc_msgs.find((x) => x.text.includes("김직접") && x.text.startsWith("[입금 확인 필요·직접 취소된 예약]")), "사장님께 확인 요청");
+  assert.equal(DB.cc_deposits.find((x) => x.name === "김직접").status, "staff_canceled");
+  const c2 = mk({ guest_name: "이만료", status: "canceled", canceled_by: "expire", checkin: "2027-01-21" }); DB.cc_bookings.push(c2);
+  d = await dep({ names: ["이만료"] }); assert.equal(d.d.matched, true); assert.equal(c2.status, "paid", "만료로 취소된 건은 방이 비면 확정(기존 정책 유지)");
+
+  // (2) 이름 일부 일치: '가나' 입금 ↔ '가나다' 예약 → 현재 정책은 자동 확정 (은행이 이름을 잘라 보내는 경우 대비). 결과만 기록
+  const p2 = mk({ guest_name: "가나다", checkin: "2027-01-22", total: 151000 }); DB.cc_bookings.push(p2);
+  d = await dep({ names: ["가나"], amount: 151000 });
+  console.log("  (2) 이름 일부 일치('가나'↔'가나다') 결과:", d.d.matched ? "자동 확정됨(현재 정책)" : "확정 안 함");
+  globalThis.__partialNameResult = d.d.matched;
+
+  // (3) 저장 실패 → 확정 문자 0건, 사장님께 알림
+  const s3 = mk({ guest_name: "박저장", checkin: "2027-01-23", total: 152000 }); DB.cc_bookings.push(s3);
+  globalThis.__failUpdate = "cc_bookings";
+  d = await dep({ names: ["박저장"], amount: 152000 });
+  globalThis.__failUpdate = null;
+  assert.equal(d.d.saved, false); assert.equal(smsFor(s3), 0, "저장 실패면 확정 문자 0건");
+  assert.ok(DB.cc_msgs.find((x) => x.text.startsWith("[입금 확인 필요·저장 실패]") && x.text.includes("박저장")));
+  assert.equal(DB.cc_deposits.find((x) => x.booking_id === s3.id).status, "db_error");
+
+  // (4) 정상 입금 중복 수신: 같은 문자 2번 + 다른 폰이 보낸 같은 입금(다른 id) 동시 → 확정 1건, 확정 문자 1건
+  const n4 = mk({ guest_name: "최중복", checkin: "2027-01-24", total: 153000 }); DB.cc_bookings.push(n4);
+  const same = "jdup" + Date.now();
+  const rs = await Promise.all([dep({ id: same, names: ["최중복"], amount: 153000 }), dep({ id: same, names: ["최중복"], amount: 153000 }), dep({ names: ["최중복"], amount: 153000 })]);
+  assert.equal(n4.status, "paid"); assert.equal(smsFor(n4), 1, "확정 문자 1건");
+  assert.equal(rs.filter((x) => x.d.matched === true && x.d.saved !== false).length, 1, "확정 처리 1건");
+  console.log("자비스 v23 지적 시험 통과 (직접 취소 후 지연 입금·저장 실패·중복 입금)");
+}

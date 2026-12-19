@@ -39,6 +39,7 @@ class Q {
       return { data: null, error: null };
     }
     let rows = tab.filter(match);
+    if (this.mode === "update" && globalThis.__failUpdate === this.t) return { data: null, error: { message: "forced failure (test)" } };
     if (this.mode === "update") { rows.forEach((r) => Object.assign(r, this.vals)); return { data: this.retSel ? rows.map((r) => ({ ...r })) : null, error: null }; }
     if (this.mode === "delete") { DB[this.t] = tab.filter((r) => !match(r)); return { data: null, error: null }; }
     for (const [c, asc] of [...this.ord].reverse()) rows = [...rows].sort((a, b) => (a[c] > b[c] ? 1 : a[c] < b[c] ? -1 : 0) * (asc ? 1 : -1));
