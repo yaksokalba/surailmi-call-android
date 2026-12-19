@@ -787,7 +787,7 @@ Deno.serve(async (req: Request) => {
       // 이름이 일부만 같으면(은행이 이름을 잘라 보냄 등) 확정은 하되, 사장님께 어떤 상황인지 확인해 달라고 알림 (사장님 결정 2026-12-19)
       const gn = String(bk.guest_name ?? "").replace(/\s+/g, "");
       const exact = names.some((t) => t === gn);
-      const partial = exact ? "" : ` · ⚠ 이름 일부만 일치: 입금자명 '${names.join(", ")}' ↔ 예약자명 '${bk.guest_name}' · 같은 손님의 입금이 맞는지(은행이 이름을 잘라 보낸 것인지, 동명이인 입금인지) 통장과 손님께 확인해 주세요`;
+      const partial = exact ? "" : ` · ⚠ 이름 일부만 일치: 입금자명 '${names.join(", ")}' ↔ 예약자명 '${bk.guest_name}' · 같은 손님의 입금이 맞는지(은행이 이름을 잘라 보낸 것인지, 동명이인인지) 손님께 확인해 주세요`;
       await notifyOnce(sb, code, `[예약 확정${exact ? "" : "·이름 확인 필요"}] 입금 자동 확인 · ${rn} ${bk.checkin} ${bk.nights}박 ${bk.guests}명 ${bk.guest_name} ${won(amount)} · ${sms}${partial} · 정온PMS에는 직접 등록하세요`);
       return json({ ok: true, matched: true, booking_id: bk.id });
     }
