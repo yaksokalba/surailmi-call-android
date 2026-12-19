@@ -1,0 +1,34 @@
+// cc-staff 시험: ESBUILD_FROM=/tmp/qt/ node cc-staff/test.mjs
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import path from "node:path";
+import assert from "node:assert/strict";
+const here = path.dirname(fileURLToPath(import.meta.url));
+const require = createRequire(process.env.ESBUILD_FROM || here + "/");
+const esbuild = require("esbuild");
+const out = await esbuild.build({ entryPoints: [path.join(here, "index.ts")], bundle: true, write: false, format: "esm", platform: "node",
+  plugins: [{ name: "fake", setup(b) { b.onResolve({ filter: /^npm:@supabase/ }, () => ({ path: path.join(here, "../cc-api/test/fake-supabase.js") })); } }] });
+globalThis.Deno = { env: { get: (k) => ({ SUPABASE_URL: "http://x", SUPABASE_SERVICE_ROLE_KEY: "k" }[k]) }, serve: (fn) => { globalThis.__h = fn; } };
+globalThis.fetch = async () => ({ text: async () => "", ok: true });
+await import("data:text/javascript;base64," + Buffer.from(out.outputFiles[0].text).toString("base64"));
+const DB = globalThis.__DB;
+DB.shops = [{ code: "p1", name: "프리메라", admin_code: "pw1234pw" }];
+const call = async (b) => { const r = await globalThis.__h(new Request("http://x", { method: "POST", body: JSON.stringify({ code: "p1", ...b }) })); return { s: r.status, d: await r.json() }; };
+const old = new Date(Date.now() - 22 * 3600e3).toISOString(), now = new Date().toISOString();
+DB.fcm_tokens = [{ shop_code: "p1", token: "a", name: "조영화", updated_at: old }, { shop_code: "p1", token: "b", name: "조영화", updated_at: now }, { shop_code: "p1", token: "c", name: "황장", updated_at: now }];
+DB.cc_roles = [{ shop_code: "p1", name: "조영화", role: "reserve" }, { shop_code: "p1", name: "황장", role: "guest" }];
+DB.cc_phone_lang = [{ shop_code: "p1", name: "조영화", lang: "vi" }];
+DB.cc_devices = [{ id: 1, shop_code: "p1", token_hash: "" }];
+let r = await call({ action: "seen" }); assert.equal(r.s, 403, "열쇠·비밀번호 없으면 거절");
+r = await call({ action: "seen", admin: "틀림" }); assert.equal(r.s, 403);
+r = await call({ action: "seen", admin: "pw1234pw" }); assert.equal(r.s, 200);
+assert.equal(r.d.seen["조영화"], now, "같은 이름 중 가장 최근 접속"); assert.ok(r.d.seen["황장"]);
+r = await call({ action: "kick", name: "조영화" }); assert.equal(r.s, 403, "내보내기는 비밀번호 필요");
+r = await call({ action: "kick", admin: "틀림", name: "조영화" }); assert.equal(r.s, 403);
+assert.equal(DB.fcm_tokens.length, 3, "실패한 요청은 아무것도 지우지 않음");
+r = await call({ action: "kick", admin: "pw1234pw", name: "조영화" }); assert.equal(r.s, 200);
+assert.deepEqual(DB.fcm_tokens.map((x) => x.token), ["c"], "같은 이름 폰 전부 내보냄, 다른 직원은 그대로");
+assert.deepEqual(DB.cc_roles.map((x) => x.name), ["황장"]); assert.equal(DB.cc_phone_lang.length, 0);
+r = await call({ action: "kick", admin: "pw1234pw", name: "" }); assert.equal(r.s, 400);
+r = await call({ action: "zzz", admin: "pw1234pw" }); assert.equal(r.s, 403);
+console.log("cc-staff 시험 모두 통과");
