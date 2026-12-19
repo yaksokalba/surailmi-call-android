@@ -102,6 +102,19 @@ assert.equal(r.d.pms.ok, true); assert.equal(r.d.pms.refund_amount, 220000); ass
 assert.equal(M.calls.at(-1).agree, 220000, "환불 예정액에 동의한 금액으로 취소 요청");
 r = await call({ action: "mini_probe", step: "cancel", booking_id: "bc1", agree: 1000 });
 assert.equal(r.d.pms.result, "quote_changed", "예정액과 다른 동의 금액이면 취소 안 함");
+// 카운터 취소 확인 창: 먼저 환불 예정액 조회 → 그 금액으로 취소 / 금액이 바뀌면 거절
+DB.cc_bookings.push({ id: "bc2", shop_code: "t1", room_id: 501, checkin: "2027-01-11", nights: 1, guests: 2, guest_name: "카운터손님", total: 220000, status: "paid", pms_ref: "TH-C", created_at: new Date().toISOString() });
+r = await call({ action: "cancel_quote", bookingId: "bc2", admin: "pw1234pw" });
+assert.equal(r.d.ok, true); assert.equal(r.d.pms, true); assert.equal(r.d.amount, 220000); assert.equal(r.d.pct, 100);
+r = await call({ action: "cancel", bookingId: "bc2", agree: 1000, admin: "pw1234pw" });
+assert.equal(r.s, 409); assert.equal(r.d.result, "quote_changed"); assert.equal(r.d.quote.amount, 220000, "바뀐 예정액을 돌려줌");
+assert.equal(DB.cc_bookings.find((x) => x.id === "bc2").status, "paid", "금액이 다르면 취소 안 함");
+r = await call({ action: "cancel", bookingId: "bc2", agree: 220000, admin: "pw1234pw" });
+assert.equal(r.d.ok, true); assert.equal(r.d.pms.refund_amount, 220000); assert.equal(DB.cc_bookings.find((x) => x.id === "bc2").status, "canceled");
+r = await call({ action: "cancel_quote", bookingId: "bc2", admin: "pw1234pw" });
+assert.equal(r.s, 409, "이미 취소된 예약은 예정액 조회 안 함");
+r = await call({ action: "cancel_quote", bookingId: "bc2" });
+assert.equal(r.s, 403, "관리자 비밀번호 없으면 거절");
 globalThis.fetch = origFetch;
 console.log("미니 PMS 어댑터 시험 모두 통과");
 

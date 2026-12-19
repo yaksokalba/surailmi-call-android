@@ -318,6 +318,8 @@ type PmsAdapter = {
   confirm?: (bk: any, eventId: string, amount: number) => Promise<{ ok: boolean; result: string }>;
   // 예약 취소 (PMS가 환불 예정액·재고 해제를 처리). 없으면 콜센터 표만 취소
   cancel?: (bk: any, agree?: number) => Promise<{ ok: boolean; result: string; refund_amount?: number; refund_status?: string; quote?: any }>;
+  // 취소 전 환불 예정액 조회 (취소 확인 창용). ok/amount/pct/days_before/pay_status
+  quote?: (bk: any) => Promise<any>;
 };
 // ---------------------------------------------------------------- 미니 PMS(테스트 호텔) 연결 — 가상 데이터 전용
 // 콜센터 객실(cc_rooms)과 미니 PMS 객실은 이름으로 짝지음. 재고·선점·확정 판단은 미니 PMS가 함(콜센터 cc_nights 안 씀)
@@ -371,6 +373,10 @@ async function miniCancel(bk: any, agree?: number) {
   return { ok: !!c.ok, result: c.ok ? "canceled" : String(c.reason ?? "cancel_failed"), refund_amount: c.refund_amount ?? 0,
     refund_status: c.refund?.status ?? c.refund_status ?? "none", quote: q };
 }
+async function miniQuote(bk: any) {
+  if (!bk.pms_ref) return { ok: false, reason: "no_pms_ref" };
+  return await miniCall({ action: "quote", no: bk.pms_ref });
+}
 async function miniConfirm(bk: any, eventId: string, amount: number) {
   if (!bk.pms_ref) return { ok: false, result: "no_pms_ref" };
   const r = await miniCall({ action: "pay", event_id: eventId, no: bk.pms_ref, amount });
@@ -384,7 +390,7 @@ const PMS_ADAPTERS: Record<string, PmsAdapter> = {
       available: await pmsAvailability(sb, code, checkin, nights, guests) }),
     hold: pmsHold,
   },
-  mini: { availability: miniAvailability, hold: miniHold, confirm: miniConfirm, cancel: miniCancel },
+  mini: { availability: miniAvailability, hold: miniHold, confirm: miniConfirm, cancel: miniCancel, quote: miniQuote },
   jeongon: {
     // TODO(정온 API 연결): 인증 정보는 Supabase 비밀값(PMS_JEONGON_*)에서 읽고, 빈 방 조회·예약 생성(결제 대기)을 호출
     availability: async () => NOT_READY,
@@ -1175,11 +1181,18 @@ Deno.serve(async (req: Request) => {
   }
 
   // 연습장: 결제 완료 처리 → 예약 확정 + 헤이콜 1회 알림
-  if (action === "pay" || action === "cancel") {
+  if (action === "pay" || action === "cancel" || action === "cancel_quote") {
     const bid = str(body.bookingId, 40);
     const { data: bk } = await sb.from("cc_bookings").select("id,status,checkin,nights,guests,guest_name,total,pms_ref,cc_rooms(name)")
       .eq("id", bid).eq("shop_code", code).maybeSingle();
     if (!bk) return json({ error: "not_found" }, 404);
+    if (action === "cancel_quote") {   // 카운터 취소 전 확인 창: PMS가 정한 환불 예정액(정책·남은 날)을 먼저 보여줌
+      if (bk.status === "canceled") return json({ error: "already_canceled" }, 409);
+      if (!(bk as any).pms_ref) return json({ ok: true, pms: false, status: bk.status, total: bk.total });
+      const q = await ((await getPms(sb, code)).quote?.(bk) ?? Promise.resolve({ ok: false, reason: "no_quote" }));
+      if (!q.ok) return json({ error: "quote_failed", result: String(q.reason ?? "") }, 409);
+      return json({ ok: true, pms: true, status: bk.status, total: bk.total, amount: q.amount, pct: q.pct, days_before: q.days_before, pay_status: q.pay_status, valid_min: q.valid_min ?? 10 });
+    }
     if (action === "cancel") {
       let pc: any = null;
       if ((bk as any).pms_ref) {   // 외부 PMS 예약은 PMS에서 먼저 취소(환불 예정액 동의 포함). 실패하면 콜센터도 취소하지 않음
