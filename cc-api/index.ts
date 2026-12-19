@@ -52,6 +52,12 @@ async function verifyPw(pw: string, stored: string): Promise<boolean> {
   const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: unb64(p[2]), iterations: iter }, key, 256);
   return safeEq(b64(new Uint8Array(bits)), p[3]);
 }
+async function hashPw(pw: string): Promise<string> {   // verifyPw와 같은 형식 (헤이콜과 동일: pbkdf2$반복$소금$값)
+  const salt = crypto.getRandomValues(new Uint8Array(16)), iter = 150000;
+  const key = await crypto.subtle.importKey("raw", enc.encode(pw), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: iter }, key, 256);
+  return `pbkdf2$${iter}$${b64(salt)}$${b64(new Uint8Array(bits))}`;
+}
 const str = (x: unknown, n: number) => (typeof x === "string" ? x.replace(/\s+/g, " ").trim().slice(0, n) : "");
 const int = (x: unknown, lo: number, hi: number, d: number) => {
   const n = typeof x === "number" ? Math.round(x) : parseInt(String(x ?? ""), 10);
@@ -538,6 +544,18 @@ Deno.serve(async (req: Request) => {
   const { data: shop } = await sb.from("shops")
     .select("code,name,unit,labels,admin_code,admin_hash,admin_fails,admin_locked_until").eq("code", code).maybeSingle();
   if (!shop) return json({ error: "forbidden" }, 403);
+
+  // ---- 테스트 호텔 전용: 관리자 비밀번호가 아직 없을 때 한 번만 사장님이 화면에서 직접 정함 (실제 가게는 동작 안 함)
+  if (action === "cc_firstpw") {
+    if (code !== MINI_HOTEL || shop.admin_hash || shop.admin_code) return json({ ok: true, available: false });
+    if (body.check) return json({ ok: true, available: true });
+    const pw = typeof body.pw === "string" ? body.pw : "";
+    if (pw.length < 6 || pw.length > 40) return json({ error: "bad_pw" }, 400);
+    const { data: done } = await sb.from("shops").update({ admin_hash: await hashPw(pw), admin_fails: 0, admin_locked_until: null })
+      .eq("code", code).is("admin_hash", null).is("admin_code", null).select("code");
+    if (!done || done.length !== 1) return json({ error: "already" }, 409);
+    return json({ ok: true });
+  }
 
   // ---- 테스트 호텔 전용 시험 창구: 미니 PMS(pms=mini)로 설정된 가게에서만 동작. AI가 통화 중 받는 도구 결과를 그대로 돌려줌
   if (action === "mini_probe") {

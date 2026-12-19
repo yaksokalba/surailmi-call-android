@@ -164,3 +164,27 @@ console.log("미니 PMS 어댑터 시험 모두 통과");
   assert.equal(rs.filter((x) => x.d.matched === true && x.d.saved !== false).length, 1, "확정 처리 1건");
   console.log("자비스 v23 지적 시험 통과 (직접 취소 후 지연 입금·저장 실패·중복 입금)");
 }
+
+// ---------- 테스트 호텔 처음 비밀번호 정하기 (testhotel 전용, 한 번만)
+{
+  DB.shops.push({ code: "testhotel", name: "테스트 호텔(가상)", unit: "호" });
+  let r = await call({ action: "cc_firstpw", check: true }, "t1");
+  assert.equal(r.d.available, false, "다른 가게는 사용 불가");
+  r = await call({ action: "cc_firstpw", pw: "newpass99" }, "p1");
+  assert.equal(r.d.available, false, "실제 가게는 비밀번호를 새로 못 정함");
+  r = await call({ action: "cc_firstpw", check: true }, "testhotel");
+  assert.equal(r.d.available, true);
+  r = await call({ action: "cc_firstpw", pw: "123" }, "testhotel");
+  assert.equal(r.s, 400, "너무 짧은 비밀번호 거절");
+  r = await call({ action: "cc_firstpw", pw: "newpass99" }, "testhotel");
+  assert.equal(r.d.ok, true);
+  const sh = DB.shops.find((x) => x.code === "testhotel");
+  assert.ok(String(sh.admin_hash).startsWith("pbkdf2$150000$"), "평문 아닌 해시로 저장");
+  r = await call({ action: "cc_firstpw", pw: "other999" }, "testhotel");
+  assert.equal(r.d.available, false, "한 번 정하면 다시 못 정함");
+  r = await call({ action: "config", admin: "newpass99" }, "testhotel");
+  assert.equal(r.d.ok, true, "정한 비밀번호로 로그인");
+  r = await call({ action: "config", admin: "wrong999" }, "testhotel");
+  assert.equal(r.s, 403);
+  console.log("테스트 호텔 처음 비밀번호 시험 통과");
+}
