@@ -32,6 +32,36 @@ async function hashPw(pw: string): Promise<string> {
   return `pbkdf2$${iter}$${b64(salt)}$${b64(new Uint8Array(bits))}`;
 }
 
+
+// ---------------------------------------------------------------- 인증 앱(TOTP, RFC 6238) · 비밀값 암호화 · 세션
+const B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+function b32enc(u: Uint8Array): string { let bits = 0, v = 0, o = ""; for (const x of u) { v = (v << 8) | x; bits += 8; while (bits >= 5) { o += B32[(v >>> (bits - 5)) & 31]; bits -= 5; } } if (bits > 0) o += B32[(v << (5 - bits)) & 31]; return o; }
+function b32dec(s: string): Uint8Array { let bits = 0, v = 0; const o: number[] = []; for (const c of s.toUpperCase().replace(/=+$/, "")) { const i = B32.indexOf(c); if (i < 0) continue; v = (v << 5) | i; bits += 5; if (bits >= 8) { o.push((v >>> (bits - 8)) & 255); bits -= 8; } } return new Uint8Array(o); }
+async function totpAt(secretB32: string, step: number): Promise<string> {
+  const key = await crypto.subtle.importKey("raw", b32dec(secretB32), { name: "HMAC", hash: "SHA-1" }, false, ["sign"]);
+  const buf = new ArrayBuffer(8); const dv = new DataView(buf); dv.setUint32(0, Math.floor(step / 2 ** 32)); dv.setUint32(4, step >>> 0);
+  const h = new Uint8Array(await crypto.subtle.sign("HMAC", key, buf)); const off = h[19] & 15;
+  const n = ((h[off] & 0x7f) << 24) | (h[off + 1] << 16) | (h[off + 2] << 8) | h[off + 3];
+  return String(n % 1000000).padStart(6, "0");
+}
+// 코드가 맞으면 맞은 시간 단계를 돌려줌 (앞뒤 30초 허용, 이미 쓴 단계는 거절 = 같은 코드 재사용 방지)
+async function totpCheck(secretB32: string, code: string, lastStep: number): Promise<number> {
+  if (!/^\d{6}$/.test(code)) return 0;
+  const now = Math.floor(Date.now() / 30000);
+  for (const d of [0, -1, 1]) { const st = now + d; if (st > lastStep && safeEq(await totpAt(secretB32, st), code)) return st; }
+  return 0;
+}
+let aes: CryptoKey | null = null;
+async function aesKey(): Promise<CryptoKey> {
+  if (aes) return aes;
+  const raw = await crypto.subtle.digest("SHA-256", enc.encode((Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "") + "|heycall-ops-totp-v1"));
+  aes = await crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]); return aes;
+}
+async function seal(s: string): Promise<string> { const iv = crypto.getRandomValues(new Uint8Array(12)); const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await aesKey(), enc.encode(s))); return b64(iv) + "." + b64(ct); }
+async function open(s: string): Promise<string> { try { const [iv, ct] = s.split("."); return new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(iv) }, await aesKey(), unb64(ct))); } catch { return ""; } }
+async function sha(s: string): Promise<string> { return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(s)))).map((x) => x.toString(16).padStart(2, "0")).join(""); }
+function newToken(): string { return b64(crypto.getRandomValues(new Uint8Array(32))).replace(/[+/=]/g, (c) => ({ "+": "-", "/": "_", "=": "" }[c] as string)); }
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
   if (req.method !== "POST") return json({ error: "method" }, 405);
@@ -48,7 +78,7 @@ Deno.serve(async (req) => {
     if (npw.length < 8 || npw.length > 100) return json({ error: "weak_pw" }, 400);
     const { data: row } = await sb.from("ops_invite").select("id,code_hash,expires_at,fails").eq("used", false).gt("expires_at", new Date().toISOString()).order("id", { ascending: false }).limit(1).maybeSingle();
     if (!row) return json({ error: "verify" }, 401);
-    const h = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(inv)))).map((x) => x.toString(16).padStart(2, "0")).join("");
+    const h = await sha(inv);
     if (!safeEq(h, row.code_hash)) {
       const fails = (row.fails ?? 0) + 1;
       await sb.from("ops_invite").update(fails >= 5 ? { fails, used: true } : { fails }).eq("id", row.id);
@@ -57,7 +87,8 @@ Deno.serve(async (req) => {
     const { data: claimed } = await sb.from("ops_invite").update({ used: true }).eq("id", row.id).eq("used", false).select("id");
     if (!claimed || !claimed.length) return json({ error: "verify" }, 401);
     await sb.from("ops_company").delete().neq("id", id);   // 회사 계정은 하나만 둠
-    await sb.from("ops_company").upsert({ id, pw_hash: await hashPw(npw), fails: 0, locked_until: null, updated_at: new Date().toISOString() });
+    await sb.from("ops_company").upsert({ id, pw_hash: await hashPw(npw), fails: 0, locked_until: null, totp_secret_enc: null, totp_enabled: false, totp_last_step: 0, updated_at: new Date().toISOString() });
+    await sb.from("ops_sessions").delete().neq("token_hash", "");   // 새로 만들면 이전 로그인은 모두 끊음
     return json({ ok: true });
   }
   if (body.action === "has_account") {
@@ -65,18 +96,54 @@ Deno.serve(async (req) => {
     return json({ ok: true, exists: (count ?? 0) > 0 });
   }
 
-  // ---- 회사 로그인 (5회 틀리면 15분 잠금)
-  const cid = str(body.id, 30).toLowerCase(), pw = typeof body.pw === "string" ? body.pw : "";
-  if (!cid || !pw || pw.length > 200) return json({ error: "login" }, 401);
-  const { data: co } = await sb.from("ops_company").select("id,pw_hash,fails,locked_until").eq("id", cid).maybeSingle();
-  if (!co) { await verifyPw(pw, "pbkdf2$150000$AAAAAAAAAAAAAAAAAAAAAA==$AAAA"); return json({ error: "login" }, 401); }   // 아이디 유무를 시간으로 알 수 없게
-  if (co.locked_until && new Date(co.locked_until) > new Date()) return json({ error: "locked" }, 429);
-  if (!(await verifyPw(pw, co.pw_hash))) {
-    const fails = (co.fails ?? 0) + 1;
-    await sb.from("ops_company").update(fails >= 5 ? { fails: 0, locked_until: new Date(Date.now() + 15 * 60000).toISOString() } : { fails }).eq("id", cid);
-    return json({ error: "login" }, 401);
+  const SESSION_H = 8, TICKET_MIN = 5;
+  const lockOf = async (id: string) => { await sb.from("ops_company").update({ fails: 0, locked_until: new Date(Date.now() + 15 * 60000).toISOString() }).eq("id", id); };
+  // ---- 1단계: 아이디·비밀번호 (5회 틀리면 15분 잠금) → 2단계용 임시 표(5분)
+  if (body.action === "login") {
+    const cid = str(body.id, 30).toLowerCase(), pw = typeof body.pw === "string" ? body.pw : "";
+    if (!cid || !pw || pw.length > 200) return json({ error: "login" }, 401);
+    const { data: co } = await sb.from("ops_company").select("id,pw_hash,fails,locked_until,totp_enabled").eq("id", cid).maybeSingle();
+    if (!co) { await verifyPw(pw, "pbkdf2$150000$AAAAAAAAAAAAAAAAAAAAAA==$AAAA"); return json({ error: "login" }, 401); }   // 아이디 유무를 시간으로 알 수 없게
+    if (co.locked_until && new Date(co.locked_until) > new Date()) return json({ error: "locked" }, 429);
+    if (!(await verifyPw(pw, co.pw_hash))) {
+      const fails = (co.fails ?? 0) + 1;
+      if (fails >= 5) await lockOf(cid); else await sb.from("ops_company").update({ fails }).eq("id", cid);
+      return json({ error: "login" }, 401);
+    }
+    const ticket = newToken();
+    await sb.from("ops_sessions").delete().lt("expires_at", new Date().toISOString());
+    await sb.from("ops_sessions").insert({ token_hash: await sha(ticket), kind: "ticket", company_id: cid, expires_at: new Date(Date.now() + TICKET_MIN * 60000).toISOString() });
+    if (co.totp_enabled) return json({ ok: true, step: "code", ticket });
+    const secret = b32enc(crypto.getRandomValues(new Uint8Array(20)));   // 처음 한 번: 인증 앱에 등록할 비밀값
+    await sb.from("ops_company").update({ totp_secret_enc: await seal(secret), totp_last_step: 0 }).eq("id", cid);
+    const uri = `otpauth://totp/${encodeURIComponent("헤이콜 본사:" + cid)}?secret=${secret}&issuer=${encodeURIComponent("헤이콜 본사")}&algorithm=SHA1&digits=6&period=30`;
+    return json({ ok: true, step: "enroll", ticket, secret, uri });
   }
-  if (co.fails) await sb.from("ops_company").update({ fails: 0 }).eq("id", cid);
+  // ---- 2단계: 인증 앱 6자리 숫자 → 로그인 표(8시간)
+  if (body.action === "mfa") {
+    const ticket = str(body.ticket, 80), code = str(body.code, 10);
+    const { data: tk } = await sb.from("ops_sessions").select("token_hash,company_id,expires_at,fails").eq("token_hash", await sha(ticket)).eq("kind", "ticket").maybeSingle();
+    if (!tk || new Date(tk.expires_at) < new Date()) return json({ error: "expired" }, 401);
+    const { data: co } = await sb.from("ops_company").select("id,totp_secret_enc,totp_enabled,totp_last_step").eq("id", tk.company_id).maybeSingle();
+    const secret = co?.totp_secret_enc ? await open(co.totp_secret_enc) : "";
+    const step = secret ? await totpCheck(secret, code, Number(co!.totp_last_step ?? 0)) : 0;
+    if (!step) {
+      const fails = (tk.fails ?? 0) + 1;
+      if (fails >= 5) { await sb.from("ops_sessions").delete().eq("token_hash", tk.token_hash); await lockOf(tk.company_id); return json({ error: "locked" }, 429); }
+      await sb.from("ops_sessions").update({ fails }).eq("token_hash", tk.token_hash);
+      return json({ error: "code" }, 401);
+    }
+    await sb.from("ops_company").update({ totp_enabled: true, totp_last_step: step, fails: 0 }).eq("id", tk.company_id);
+    await sb.from("ops_sessions").delete().eq("token_hash", tk.token_hash);
+    const token = newToken();
+    await sb.from("ops_sessions").insert({ token_hash: await sha(token), kind: "session", company_id: tk.company_id, expires_at: new Date(Date.now() + SESSION_H * 3600e3).toISOString() });
+    return json({ ok: true, token });
+  }
+  // ---- 이후 요청은 로그인 표로만 확인
+  const tok = str(body.token, 80);
+  const { data: ses } = tok ? await sb.from("ops_sessions").select("token_hash,expires_at").eq("token_hash", await sha(tok)).eq("kind", "session").maybeSingle() : { data: null };
+  if (!ses || new Date(ses.expires_at) < new Date()) return json({ error: "login" }, 401);
+  if (body.action === "logout") { await sb.from("ops_sessions").delete().eq("token_hash", ses.token_hash); return json({ ok: true }); }
 
   if (body.action !== "stats") return json({ error: "unknown_action" }, 400);
   const days = Math.max(1, Math.min(120, Math.round(Number(body.days)) || 30));
@@ -92,9 +159,11 @@ Deno.serve(async (req) => {
   const count = (arr: any[] | null) => { const m: Record<string, number> = {}; (arr ?? []).forEach((x) => { m[x.shop_code] = (m[x.shop_code] ?? 0) + 1; }); return m; };
   const last: Record<string, string> = {}; (lastAll ?? []).forEach((x: any) => { if (!last[x.shop_code]) last[x.shop_code] = x.day; });
   const dn = count(devs), tn = count(toks);
+  const { data: calls } = await sb.from("cc_calls").select("started_at,shop_code,line,seconds,result,lang,cost_won,needs_callback").order("started_at", { ascending: false }).limit(300);
   return json({
     ok: true, days, since, win_per_min: 20,
     shops: (shops ?? []).map((s: any) => ({ code: s.code, name: s.name, kind: s.kind, created_at: s.created_at, devices: dn[s.code] ?? 0, push_phones: tn[s.code] ?? 0, last_day: last[s.code] ?? null })),
     rows: rows ?? [],
+    calls: calls ?? [],
   });
 });
