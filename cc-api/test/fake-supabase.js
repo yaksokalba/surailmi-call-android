@@ -9,6 +9,7 @@ class Q {
   upsert(v, o) { this.mode = "upsert"; this.vals = v; this.up = o || {}; return this; }
   delete() { this.mode = "delete"; return this; }
   eq(c, v) { this.f.push((r) => r[c] === v); return this; }
+  neq(c, v) { this.f.push((r) => r[c] !== v); return this; }
   is(c, v) { this.f.push((r) => (r[c] ?? null) === v); return this; }
   not(c, op, v) { this.f.push((r) => (r[c] ?? null) !== v); return this; }
   gt(c, v) { this.f.push((r) => r[c] != null && r[c] > v); return this; }
@@ -26,6 +27,9 @@ class Q {
     const match = (r) => this.f.every((fn) => fn(r));
     if (this.mode === "insert") {
       if (this.t === "cc_deposits" && tab.some((r) => r.id === this.vals.id)) return { data: null, error: { message: "duplicate key" } };
+      if (this.t === "pg_events" && tab.some((r) => r.key === this.vals.key)) return { data: null, error: { message: "duplicate key" } };
+      if (this.t === "pg_payments" && tab.some((r) => r.id === this.vals.id)) return { data: null, error: { message: "duplicate key" } };
+      if (this.t === "cc_nights" && (Array.isArray(this.vals) ? this.vals : [this.vals]).some((v) => tab.some((r) => r.room_id === v.room_id && r.night === v.night)) && globalThis.__nightsUnique) return { data: null, error: { message: "duplicate key" } };
       const rows = (Array.isArray(this.vals) ? this.vals : [this.vals]).map((v) => ({ id: seq++, created_at: new Date().toISOString(), ...v }));
       rows.forEach((r) => tab.push(r));
       return { data: this.one ? rows[0] : rows, error: null };

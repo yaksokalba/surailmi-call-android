@@ -388,6 +388,16 @@ async function miniConfirm(bk: any, eventId: string, amount: number) {
   const r = await miniCall({ action: "pay", event_id: eventId, no: bk.pms_ref, amount });
   return { ok: r.result === "confirmed", result: String(r.result ?? r.error ?? "pms_error") };
 }
+// ---------------------------------------------------------------- PG(가게가 계약한 결제대행사) 연결 — pg 함수에 맡김
+async function pgCall(b: Record<string, unknown>): Promise<any> {
+  try {
+    const k = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+    const r = await fetch(`${Deno.env.get("SUPABASE_URL")}/functions/v1/pg`, {
+      method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + k }, body: JSON.stringify(b) });
+    return await r.json();
+  } catch { return { ok: false, reason: "pg_error" }; }
+}
+const PG_METHOD: Record<string, string> = { card: "카드", vbank: "가상계좌" };
 const NOT_READY = { ok: false, reason: "pms_not_connected",
   note: "예약 시스템이 아직 연결되지 않음. 빈 방 확인·예약을 약속하지 말고, 원하는 날짜·인원·연락처만 받아 사장님께 전달한다고 안내한 뒤 report_call(callback)로 남길 것." };
 const PMS_ADAPTERS: Record<string, PmsAdapter> = {
@@ -545,6 +555,47 @@ Deno.serve(async (req: Request) => {
     .select("code,name,unit,labels,admin_code,admin_hash,admin_fails,admin_locked_until").eq("code", code).maybeSingle();
   if (!shop) return json({ error: "forbidden" }, 403);
 
+  // ---- PG 결제 완료 (pg 함수가 서버 열쇠로만 부름): 예약 확정 + 손님 확정 문자 + 사장님 알림. 같은 결제는 한 번만
+  if (action === "pg_paid") {
+    const k = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+    if (!k || !safeEq(req.headers.get("authorization") ?? "", "Bearer " + k)) return json({ error: "forbidden" }, 403);
+    const pid = str(body.payment_id, 64), amount = int(body.amount, 1, 1e9, 0), how = PG_METHOD[str(body.method, 10)] ?? "온라인";
+    const { error: de } = await sb.from("cc_deposits").insert({ id: "pg:" + pid, shop_code: code, amount, name: how });
+    if (de) return json({ ok: true, dup: true });
+    const { data: bk } = await sb.from("cc_bookings").select("id,status,room_id,checkin,nights,guests,guest_name,total,phone,lang,pms_ref,cc_rooms(name)")
+      .eq("id", str(body.booking_id, 40)).eq("shop_code", code).maybeSingle();
+    const rn = (bk as any)?.cc_rooms?.name ?? "";
+    const review = async (st: string, why: string) => {
+      await sb.from("cc_deposits").update({ status: st, booking_id: bk?.id ?? null }).eq("id", "pg:" + pid);
+      await notifyOnce(sb, code, `[결제 확인 필요] ${how} ${won(amount)} 결제됨 · ${bk ? `${rn} ${bk.checkin} ${bk.nights}박 ${bk.guest_name ?? ""}` : "예약 없음"} · ${why} · 손님께 연락해 확정 또는 환불을 정해 주세요`);
+      return json({ ok: true, matched: false, review: st });
+    };
+    if (!bk) return await review("no_booking", "연결된 예약을 찾지 못했습니다");
+    if (bk.status !== "hold") return await review(bk.status === "paid" ? "double" : "not_hold", bk.status === "paid" ? "이미 확정된 예약에 결제가 한 번 더 들어왔습니다" : "이미 취소·만료된 예약입니다");
+    if (amount !== bk.total) return await review("amount", `예약 금액(${won(bk.total)})과 다릅니다`);
+    if (!bk.pms_ref) {   // 콜센터 자체 표(연습장): 방이 비어 있어야 확정
+      const { data: mine } = await sb.from("cc_nights").select("night").eq("booking_id", bk.id);
+      if (!(mine ?? []).length) {
+        const rows = Array.from({ length: bk.nights }, (_, i) => ({ room_id: bk.room_id, night: addDays(bk.checkin, i), booking_id: bk.id }));
+        const { error: ne } = await sb.from("cc_nights").insert(rows);
+        if (ne) return await review("conflict", "그 사이 다른 예약이 방을 잡았습니다");
+      }
+    } else {
+      const pc = await (await getPms(sb, code)).confirm?.(bk, "pg-" + pid, amount);
+      if (!pc || !pc.ok) return await review("pms_" + (pc?.result ?? "none").slice(0, 20), `예약 프로그램(PMS)이 확정하지 않았습니다(${pc?.result ?? "연결 없음"})`);
+    }
+    const { data: upd, error: ue } = await sb.from("cc_bookings").update({ status: "paid", hold_until: null }).eq("id", bk.id).eq("status", "hold").select("id");
+    if (ue || !upd || upd.length !== 1) return await review(ue ? "db_error" : "race", "예약 확정 저장에 실패했습니다");
+    await sb.from("cc_deposits").update({ status: "confirmed", booking_id: bk.id }).eq("id", "pg:" + pid);
+    const useKr = !bk.lang || String(bk.lang).toLowerCase().startsWith("ko");
+    const ctext = useKr ? `[${shop.name}] ${bk.guest_name ? bk.guest_name + "님 " : ""}예약이 확정되었습니다.\n${rn} / ${bk.checkin} / ${bk.nights}박 / ${bk.guests}명\n${how} 결제 ${won(amount)} 확인했습니다. 방문을 기다리겠습니다.`
+      : `[${shop.name}] Your booking is confirmed.\n${rn} / check-in ${bk.checkin} / ${bk.nights} night(s) / ${bk.guests} guest(s)\nPayment of ${amount.toLocaleString("en-US")} KRW received. See you soon!`;
+    let sms = "문자 번호 없음";
+    if (bk.phone) { const r = await (await getSmsSender(sb, code))(sb, code, bk.id, bk.phone, ctext); sms = r.ok ? "손님께 확정 문자 발송 요청함" : "확정 문자 발송 불가"; }
+    await notifyOnce(sb, code, `[예약 확정] ${how} 결제 자동 확인 · ${rn} ${bk.checkin} ${bk.nights}박 ${bk.guests}명 ${bk.guest_name ?? ""} ${won(amount)} · ${sms}${bk.pms_ref ? "" : " · 정온PMS에는 직접 등록하세요"}`);
+    return json({ ok: true, matched: true, booking_id: bk.id });
+  }
+
   // ---- 테스트 호텔 전용: 관리자 비밀번호가 아직 없을 때 한 번만 사장님이 화면에서 직접 정함 (실제 가게는 동작 안 함)
   if (action === "cc_firstpw") {
     if (code !== MINI_HOTEL || shop.admin_hash || shop.admin_code) return json({ ok: true, available: false });
@@ -641,12 +692,37 @@ Deno.serve(async (req: Request) => {
       const phone = str(a.phone, 20).replace(/[^0-9+]/g, "") || bk?.phone || "";
       const nm = str(a.guest_name, 30);
       if (bk && nm && nm !== bk.guest_name) { await sb.from("cc_bookings").update({ guest_name: nm }).eq("id", bk.id); (bk as any).guest_name = nm; }
+      const pgh = bk && bk.status === "hold" ? await pgCall({ action: "has", code }) : null;   // 가게 PG가 연결돼 있으면 결제 링크(카드·가상계좌)로 안내
       if (!bk || bk.status !== "hold") result = { ok: false, reason: "no_hold" };
-      else if (!bk.guest_name && a.method !== "card") {
+      else if (!bk.guest_name && a.method !== "card" && !pgh?.has) {
         result = { ok: false, reason: "no_name", note: "계좌 안내 문자를 보내기 전에 '계좌이체하실 때 입금하시는 분의 성함이 어떻게 되나요?'라고 입금자명을 물어보고(예약자와 달라도 실제 입금할 분 이름), guest_name 인자에 넣어 같은 도구를 다시 호출." };
       }
-      else if (a.method === "card") {
-        result = { ok: false, reason: "card_not_ready", note: "카드결제 링크는 아직 준비 중. 계좌이체 문자로 안내할 것." };
+      else if (a.method === "card" && !pgh?.has) {
+        result = { ok: false, reason: "card_not_ready", note: "이 가게는 카드결제 연결이 아직 없음. 계좌이체 문자로 안내할 것." };
+      } else if (pgh?.has && phone.replace(/\D/g, "").length < 9) {
+        result = { ok: false, reason: "no_phone", note: "결제 링크를 받을 휴대폰 번호가 없음. 번호를 다시 물어보고 숫자를 한 번 따라 읽어 확인한 뒤 같은 도구를 다시 호출(phone 인자에 번호)." };
+      } else if (pgh?.has) {
+        if (!bk.total) result = { ok: false, reason: "no_price", note: "요금이 등록되지 않아 결제 링크를 만들 수 없음. 사장님이 확인 후 연락드린다고 안내." };
+        else {
+          const rn = (bk as any).cc_rooms?.name ?? "";
+          const link = await pgCall({ action: "create", code, booking_id: bk.id, amount: bk.total, phone, order_name: `${shop.name} ${rn} ${bk.checkin} ${bk.nights}박`.slice(0, 80),
+            expires_at: bk.hold_until || new Date(Date.now() + 3 * 3600_000).toISOString() });
+          if (!link.ok) result = { ok: false, reason: "pg_link_failed", note: "결제 링크를 만들지 못함. 사장님이 곧 연락드려 결제를 안내하겠다고 안내." };
+          else {
+            const until = bk.hold_until ? kstClock(bk.hold_until) : "";
+            const useKr = !bk.lang || String(bk.lang).toLowerCase().startsWith("ko");
+            const text = useKr
+              ? `[${shop.name}] ${bk.guest_name ? bk.guest_name + "님 " : ""}예약 결제 안내\n${rn} / ${bk.checkin} / ${bk.nights}박 / ${bk.guests}명\n결제 금액: ${won(bk.total)}\n아래 링크에서 카드 또는 가상계좌로 결제해 주세요${until ? " (" + until + "까지)" : ""}.\n${link.url}\n결제가 확인되면 예약 확정 문자를 드립니다.`
+              : `[${shop.name}] Payment link\n${rn} / check-in ${bk.checkin} / ${bk.nights} night(s) / ${bk.guests} guest(s)\nAmount: ${bk.total.toLocaleString("en-US")} KRW\nPay by card or virtual account${until ? " by " + until + " (KST)" : ""}:\n${link.url}\nWe will send a confirmation once payment is complete.`;
+            await sb.from("cc_bookings").update({ payment_sent: true, phone, payment_text: text }).eq("id", bk.id);
+            const sent = await (await getSmsSender(sb, code))(sb, code, bk.id, phone, text);
+            await notifyOnce(sb, code, `[결제 링크 발송] ${rn} ${bk.checkin} ${bk.nights}박 ${bk.guests}명 ${bk.guest_name ?? ""} ${phone} ${won(bk.total)} · ${sent.ok ? "손님에게 결제 링크 문자 발송 요청함" : "문자 발송 불가(예약폰 없음)"} · 결제되면 자동으로 확정합니다`);
+            result = sent.ok
+              ? { ok: true, sms: "requested", mode: "pg_link", total_text: won(bk.total), pay_until: until,
+                  note: "결제 링크 문자를 손님 번호로 보냈다고 안내. 링크에서 카드 또는 가상계좌 중 편한 방법으로 결제하면 되고, 결제가 확인되면 자동으로 확정 문자가 간다고 안내. 입금자명은 따로 맞출 필요 없음." }
+              : { ok: false, reason: "sms_unavailable", note: "지금 문자를 보낼 수 없음. 사장님이 곧 따로 연락드려 결제를 안내하겠다고 안내." };
+          }
+        }
       } else if (!st?.pay_account || !st?.pay_bank) {
         result = { ok: false, reason: "no_account", note: "입금 계좌가 설정돼 있지 않음. 결제 안내는 사장님이 확인 후 따로 연락드린다고 안내할 것." };
       } else if (phone.replace(/\D/g, "").length < 9) {
@@ -1206,20 +1282,40 @@ Deno.serve(async (req: Request) => {
     if (!bk) return json({ error: "not_found" }, 404);
     if (action === "cancel_quote") {   // 카운터 취소 전 확인 창: PMS가 정한 환불 예정액(정책·남은 날)을 먼저 보여줌
       if (bk.status === "canceled") return json({ error: "already_canceled" }, 409);
-      if (!(bk as any).pms_ref) return json({ ok: true, pms: false, status: bk.status, total: bk.total });
+      const pgs = await pgCall({ action: "status", code, booking_id: bk.id });
+      const pg = pgs?.paid ? { method: pgs.paid.method, refundable: pgs.paid.refundable, banks: pgs.banks ?? [] } : null;   // 가게 PG로 결제된 금액(자동 환불 대상)
+      if (!(bk as any).pms_ref) return json({ ok: true, pms: false, status: bk.status, total: bk.total, pg });
       const q = await ((await getPms(sb, code)).quote?.(bk) ?? Promise.resolve({ ok: false, reason: "no_quote" }));
       if (!q.ok) return json({ error: "quote_failed", result: String(q.reason ?? "") }, 409);
-      return json({ ok: true, pms: true, status: bk.status, total: bk.total, amount: q.amount, pct: q.pct, days_before: q.days_before, pay_status: q.pay_status, valid_min: q.valid_min ?? 10 });
+      return json({ ok: true, pms: true, status: bk.status, total: bk.total, amount: q.amount, pct: q.pct, days_before: q.days_before, pay_status: q.pay_status, valid_min: q.valid_min ?? 10, pg });
     }
     if (action === "cancel") {
       let pc: any = null;
+      // PG 결제분이 있으면 취소 전에 환불 조건부터 확인 (PMS만 취소되고 환불은 못 하는 일 방지)
+      const pgs = await pgCall({ action: "status", code, booking_id: bk.id });
+      if (pgs?.paid) {
+        const want = (bk as any).pms_ref ? int(body.agree, 0, 1e9, -1) : int(body.refund, 0, pgs.paid.refundable, -1);
+        if (!(bk as any).pms_ref && want < 0) return json({ error: "refund_amount_required", refundable: pgs.paid.refundable }, 409);
+        if (pgs.paid.method === "vbank" && want !== 0 && !(body.refund_account && typeof body.refund_account === "object"))
+          return json({ error: "need_refund_account", refundable: pgs.paid.refundable }, 409);
+      }
       if ((bk as any).pms_ref) {   // 외부 PMS 예약은 PMS에서 먼저 취소(환불 예정액 동의 포함). 실패하면 콜센터도 취소하지 않음
         pc = await (await getPms(sb, code)).cancel?.(bk, body.agree === undefined ? undefined : int(body.agree, 0, 1e9, -1));
         if (!pc || !pc.ok) return json({ error: "pms_not_canceled", result: pc?.result ?? "none", quote: pc?.quote }, 409);
       }
+      // 가게 PG로 결제된 예약이면 PG에서 환불 (PMS가 정한 예정액, PMS가 없으면 카운터에서 정한 금액). 같은 예약 환불은 PG에 한 번만
+      let pgRefund: any = null;
+      if (pgs?.paid) {
+        const amt = pc ? Math.min(Number(pc.refund_amount ?? 0), pgs.paid.refundable) : int(body.refund, 0, pgs.paid.refundable, 0);
+        pgRefund = await pgCall({ action: "refund", code, booking_id: bk.id, amount: amt, reason: "예약 취소", refund_account: body.refund_account });
+      } else await pgCall({ action: "refund", code, booking_id: bk.id, amount: 0 });   // 결제 전이면 보낸 결제 링크만 닫음
       await sb.from("cc_nights").delete().eq("booking_id", bk.id);
       await sb.from("cc_bookings").update({ status: "canceled", canceled_by: "staff", hold_until: null }).eq("id", bk.id);
-      return json({ ok: true, pms: pc });
+      if (pgRefund && !pgRefund.ok) {
+        const rn = (bk as any).cc_rooms?.name ?? "";
+        await notifyOnce(sb, code, `[환불 실패·직접 처리 필요] ${rn} ${bk.checkin} ${bk.guest_name ?? ""} 예약은 취소됐지만 PG 환불이 되지 않았습니다(${pgRefund.reason ?? "오류"}) · PG 관리자 화면에서 직접 환불해 주세요`);
+      }
+      return json({ ok: true, pms: pc, pg: pgRefund });
     }
     if (bk.status !== "hold") return json({ error: "not_hold" }, 409);
     if ((bk as any).pms_ref) {
