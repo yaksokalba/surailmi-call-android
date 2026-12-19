@@ -104,11 +104,7 @@ await call({ action: "cc_chat_list", admin: "pw1234pw" }); assert.ok(!DB.cc_chat
     return { text: async () => "", ok: true };
   };
   Deno.env.get = ((g) => (k) => (k === "GEMINI_API_KEY" ? "gk" : g(k)))(Deno.env.get);
-  r = await call({ action: "qr_voice", t: t1, lang: "ko", text: "수건 두 개 주세요" }); assert.equal(r.s, 200);
-  assert.ok(DB.cc_msgs.find((x) => x.text === "[투숙객 음성] 302호 수건 두 개 주세요" && x.kind === "req"), "한국어 음성은 그대로 푸시");
-  r = await call({ action: "qr_voice", t: t1, lang: "en", text: "How much is a beer?" }); assert.equal(r.s, 200);
-  assert.ok(DB.cc_msgs.find((x) => x.text.includes("[번역]How much is a beer?") && x.text.includes("원문(en): How much is a beer?")), "외국어는 한국어 번역과 원문을 함께");
-  r = await call({ action: "qr_voice", t: t1, lang: "en", text: "" }); assert.equal(r.s, 400);
+  r = await call({ action: "qr_voice", t: t1, lang: "ko", text: "수건 두 개 주세요" }); assert.equal(r.s, 403, "QR 음성 전달은 없앴음(AI로 대응)");
   r = await call({ action: "qr_ai", t: t1, pw: "1234", q: "wifi?", lang: "en" }); assert.equal(r.s, 403, "비밀번호 설정 전엔 AI 꺼짐");
   assert.equal(r.d.error, "ai_off");
   r = await call({ action: "cc_aipw_set", admin: "틀림", pw: "1234" }); assert.equal(r.s, 403);

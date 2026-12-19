@@ -930,18 +930,10 @@ Deno.serve(async (req: Request) => {
   }
 
   // ---- 객실 QR 손님 페이지: 객실 QR 열쇠(qr_token)로만 확인 (관리자 비밀번호 아님)
-  if (action === "qr_info" || action === "qr_request" || action === "qr_status" || action === "qr_chat_send" || action === "qr_chat_poll" || action === "qr_voice" || action === "qr_ai" || action === "qr_ai_start") {
+  if (action === "qr_info" || action === "qr_request" || action === "qr_status" || action === "qr_chat_send" || action === "qr_chat_poll" || action === "qr_ai" || action === "qr_ai_start") {
     const room = await qrRoom(sb, code, body.t);
     if (!room) return json({ error: "forbidden" }, 403);
     const rt = roomText(room, shop.unit || "");
-    if (action === "qr_voice") {   // 손님이 말한 내용(폰이 글로 바꿈) → 직원 폰 푸시. 외국어는 한국어로 옮겨 함께 보냄
-      const text = str(body.text, 300); if (!text) return json({ error: "empty" }, 400);
-      const lg = QR_LANGS.includes(str(body.lang, 5).toLowerCase()) ? str(body.lang, 5).toLowerCase() : "en";
-      const ko = lg === "ko" ? "" : await translate(text, "ko");
-      const msg = lg === "ko" ? `[투숙객 음성] ${rt} ${text}` : `[투숙객 음성] ${rt} ${ko || "(번역 실패)"} · 원문(${lg}): ${text}`;
-      const r = await ccSendFull(sb, code, "req", msg.slice(0, 600), room.id);
-      return json({ ok: true, id: r.id, delivered: r.n });
-    }
     if (action === "qr_ai_start") {   // 손님 AI(실시간 음성): 가게 비밀번호가 맞을 때만. 투숙객 응대 전용 통화로 시작
       const ck = await checkAiPw(sb, code, body.pw);
       if (ck === "off") return json({ error: "ai_off" }, 403);
