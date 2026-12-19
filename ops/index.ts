@@ -1,5 +1,5 @@
 // 헤이콜 운영자 통계 서버 — 업체(가게)별 AI 통화·음성 메시지·문자·예약·결제 사용량을 모아서 보여줌
-// 회사(운영자) 전용 아이디·비밀번호로 로그인 (ops_company, 5회 틀리면 15분 잠금). 처음 설정·재설정은 ops_admins 매장의 관리자 비밀번호로 본인 확인
+// 회사(운영자) 전용 아이디·비밀번호로 로그인 (ops_company, 5회 틀리면 15분 잠금). 처음 설정·재설정은 한 번만 쓰는 가입코드(ops_invite)로
 // 통계는 ops_daily(일별·가게별 집계)에서 읽음 — 원본이 지워져도 남도록 열 때마다 ops_snapshot 으로 갱신
 import { createClient } from "npm:@supabase/supabase-js@2";
 
@@ -39,26 +39,23 @@ Deno.serve(async (req) => {
   const sb = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, { auth: { persistSession: false } });
 
   const str = (x: unknown, n: number) => (typeof x === "string" ? x.trim().slice(0, n) : "");
-  // ---- 처음 설정·비밀번호 재설정: 운영자로 등록된 매장(프리메라)의 관리자 비밀번호로 본인 확인 후 회사 아이디·비밀번호를 정함
+  // ---- 처음 설정·비밀번호 재설정: 한 번만 쓰는 가입코드(ops_invite, 24시간, 5번 틀리면 폐기)로 회사 아이디·비밀번호를 정함
   if (body.action === "setup") {
-    const code = str(body.code, 40), shopPw = typeof body.shop_pw === "string" ? body.shop_pw : "";
+    const inv = str(body.invite, 60).toLowerCase();
     const id = str(body.id, 30).toLowerCase(), npw = typeof body.new_pw === "string" ? body.new_pw : "";
-    if (!code || !shopPw || shopPw.length > 200) return json({ error: "verify" }, 401);
+    if (!inv) return json({ error: "verify" }, 401);
     if (!/^[a-z0-9_.-]{3,30}$/.test(id)) return json({ error: "bad_id" }, 400);
     if (npw.length < 8 || npw.length > 100) return json({ error: "weak_pw" }, 400);
-    const { data: shop } = await sb.from("shops").select("code,admin_hash,admin_code,admin_fails,admin_locked_until").eq("code", code).maybeSingle();
-    const { data: opAdmin } = await sb.from("ops_admins").select("shop_code").eq("shop_code", code).maybeSingle();
-    if (!shop || !opAdmin) return json({ error: "verify" }, 401);
-    if (shop.admin_locked_until && new Date(shop.admin_locked_until) > new Date()) return json({ error: "locked" }, 429);
-    let ok = false;
-    if (shop.admin_hash) ok = await verifyPw(shopPw, shop.admin_hash);
-    else if (shop.admin_code) ok = safeEq(shopPw, shop.admin_code);
-    if (!ok) {
-      const fails = (shop.admin_fails ?? 0) + 1;
-      await sb.from("shops").update(fails >= 5 ? { admin_fails: 0, admin_locked_until: new Date(Date.now() + 15 * 60000).toISOString() } : { admin_fails: fails }).eq("code", code);
+    const { data: row } = await sb.from("ops_invite").select("id,code_hash,expires_at,fails").eq("used", false).gt("expires_at", new Date().toISOString()).order("id", { ascending: false }).limit(1).maybeSingle();
+    if (!row) return json({ error: "verify" }, 401);
+    const h = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(inv)))).map((x) => x.toString(16).padStart(2, "0")).join("");
+    if (!safeEq(h, row.code_hash)) {
+      const fails = (row.fails ?? 0) + 1;
+      await sb.from("ops_invite").update(fails >= 5 ? { fails, used: true } : { fails }).eq("id", row.id);
       return json({ error: "verify" }, 401);
     }
-    if (shop.admin_fails) await sb.from("shops").update({ admin_fails: 0 }).eq("code", code);
+    const { data: claimed } = await sb.from("ops_invite").update({ used: true }).eq("id", row.id).eq("used", false).select("id");
+    if (!claimed || !claimed.length) return json({ error: "verify" }, 401);
     await sb.from("ops_company").delete().neq("id", id);   // 회사 계정은 하나만 둠
     await sb.from("ops_company").upsert({ id, pw_hash: await hashPw(npw), fails: 0, locked_until: null, updated_at: new Date().toISOString() });
     return json({ ok: true });
